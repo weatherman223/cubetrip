@@ -231,7 +231,11 @@ import {
 	fetchFlightForAirport,
 	searchFlightsForComp,
 	fetchFlightsForCompetitions,
-	isFlightLate
+	isFlightLate,
+	computeTargetReturnDate,
+	selectFilteredFlight,
+	fetchReturnFlights,
+	filterCatchableReturnFlights
 } from './flight-search';
 import { findNearestAirports } from './airport-lookup';
 
@@ -2655,5 +2659,703 @@ describe('fetchFlightsForCompetitions', () => {
 		expect(result.size).toBe(0);
 		// Abort did not emit bogus 'error' route events.
 		expect(routeEvents).not.toContain('error');
+	});
+});
+
+describe('isFlightLate — event-aware & arrival buffer', () => {
+	const makeEventComp = () =>
+		makeEnrichedCompetition({
+			start_date: '2026-08-15',
+			end_date: '2026-08-16',
+			wcif: {
+				onTheSpotRegistration: false,
+				competitorLimit: 100,
+				competitorCount: 50,
+				registrationStatus: 'open',
+				scheduleStartTime: '2026-08-15T14:00:00Z', // 09:00 Chicago
+				scheduleEndTime: '2026-08-16T22:00:00Z',
+				venueTimezone: 'America/Chicago',
+				eventSchedules: {
+					'333': {
+						eventId: '333',
+						round1StartTime: '2026-08-15T14:00:00Z', // 09:00 local
+						firstStartTime: '2026-08-15T14:00:00Z',
+						lastEndTime: '2026-08-15T17:00:00Z',
+						rounds: []
+					},
+					'444': {
+						eventId: '444',
+						round1StartTime: '2026-08-15T18:00:00Z', // 13:00 local
+						firstStartTime: '2026-08-15T18:00:00Z',
+						lastEndTime: '2026-08-16T20:00:00Z',
+						rounds: []
+					}
+				}
+			}
+		});
+
+	it('activeEvents narrows the effective start window to chosen events', () => {
+		const comp = makeEventComp();
+		// Arrives 11:00 local: after 333 (09:00) but before 444 (13:00).
+		const flight = { arrivalTime: '2026-08-15T11:00:00' };
+		expect(isFlightLate(flight, comp, undefined, { activeEvents: ['333'] })).toBe(true);
+		expect(isFlightLate(flight, comp, undefined, { activeEvents: ['444'] })).toBe(false);
+	});
+
+	it('arrivalBufferMinutes is added to arrivalTime before comparing', () => {
+		const comp = makeEventComp();
+		// 333 starts 09:00 local; arriving 08:30 local
+		const flight = { arrivalTime: '2026-08-15T08:30:00' };
+		expect(isFlightLate(flight, comp, undefined, { arrivalBufferMinutes: 0 })).toBe(false);
+		expect(isFlightLate(flight, comp, undefined, { arrivalBufferMinutes: 30 })).toBe(false);
+		expect(isFlightLate(flight, comp, undefined, { arrivalBufferMinutes: 45 })).toBe(true);
+	});
+
+	it('preserves fallback when wcif is null even if options are passed', () => {
+		const comp = makeEnrichedCompetition({ start_date: '2026-08-15', wcif: null });
+		expect(
+			isFlightLate({ arrivalTime: '2026-08-14T23:30:00' }, comp, 1, {
+				arrivalBufferMinutes: 120,
+				activeEvents: ['333']
+			})
+		).toBe(false);
+		expect(
+			isFlightLate({ arrivalTime: '2026-08-15T01:00:00' }, comp, 1, {
+				arrivalBufferMinutes: 0
+			})
+		).toBe(true);
+	});
+});
+
+describe('computeTargetReturnDate', () => {
+	const makeCompWithEnd = (endUtc: string, eventSchedules?: Record<string, never> | object) =>
+		makeEnrichedCompetition({
+			start_date: '2026-08-15',
+			end_date: '2026-08-16',
+			wcif: {
+				onTheSpotRegistration: false,
+				competitorLimit: 100,
+				competitorCount: 50,
+				registrationStatus: 'open',
+				scheduleStartTime: '2026-08-15T14:00:00Z',
+				scheduleEndTime: endUtc,
+				venueTimezone: 'America/Chicago',
+				...(eventSchedules ? { eventSchedules } : {})
+			} as ReturnType<typeof makeEnrichedCompetition>['wcif']
+		});
+
+	it('defaults to comp.end_date + 1 day', () => {
+		const comp = makeCompWithEnd('2026-08-16T21:00:00Z');
+		expect(computeTargetReturnDate(comp)).toBe('2026-08-17');
+	});
+
+	it('uses leaveEarlyLocal date prefix when provided', () => {
+		const comp = makeCompWithEnd('2026-08-16T23:00:00Z');
+		expect(
+			computeTargetReturnDate(comp, {
+				leaveEarlyLocal: '2026-08-15T16:30:00',
+				allowSameDayReturn: true
+			})
+		).toBe('2026-08-15');
+	});
+
+	it('returns comp.end_date when allowSameDayReturn is true and buffered end <= 20:30 local', () => {
+		// 23:00Z = 18:00 CDT; + 120m buffer = 20:00 <= 20:30
+		const comp = makeCompWithEnd('2026-08-16T23:00:00Z');
+		expect(computeTargetReturnDate(comp, { allowSameDayReturn: true })).toBe('2026-08-16');
+	});
+
+	it('returns end_date + 1 when buffered end exceeds 20:30 local', () => {
+		// 23:45Z = 18:45 CDT; + 120m buffer = 20:45 > 20:30
+		const comp = makeCompWithEnd('2026-08-16T23:45:00Z');
+		expect(computeTargetReturnDate(comp, { allowSameDayReturn: true })).toBe('2026-08-17');
+		// With 60m buffer: 18:45 + 60m = 19:45 <= 20:30 → same-day allowed
+		expect(
+			computeTargetReturnDate(comp, {
+				allowSameDayReturn: true,
+				departureBufferMinutes: 60
+			})
+		).toBe('2026-08-16');
+	});
+
+	it('respects activeEvents when checking allowSameDayReturn', () => {
+		const comp = makeCompWithEnd('2026-08-17T00:00:00Z', {
+			'333': {
+				eventId: '333',
+				round1StartTime: '2026-08-15T14:00:00Z',
+				firstStartTime: '2026-08-15T14:00:00Z',
+				lastEndTime: '2026-08-16T22:00:00Z', // 17:00 CDT + 120m = 19:00 <= 20:30
+				rounds: []
+			},
+			'555': {
+				eventId: '555',
+				round1StartTime: '2026-08-15T15:00:00Z',
+				firstStartTime: '2026-08-15T15:00:00Z',
+				lastEndTime: '2026-08-17T00:00:00Z', // 19:00 CDT + 120m = 21:00 > 20:30
+				rounds: []
+			}
+		});
+		expect(
+			computeTargetReturnDate(comp, {
+				allowSameDayReturn: true,
+				activeEvents: ['333']
+			})
+		).toBe('2026-08-16');
+		expect(
+			computeTargetReturnDate(comp, {
+				allowSameDayReturn: true,
+				activeEvents: ['333', '555']
+			})
+		).toBe('2026-08-17');
+	});
+});
+
+describe('itineraries retention, currency, maxStops, and FlightSearchOptions', () => {
+	beforeEach(() => {
+		vi.restoreAllMocks();
+		const mockFn = findNearestAirports as ReturnType<typeof vi.fn>;
+		mockFn.mockReturnValue([
+			{
+				airport: {
+					iata: 'LAX',
+					name: 'LAX',
+					latitude: 33.94,
+					longitude: -118.41,
+					city: 'LA',
+					country: 'US'
+				},
+				distanceKm: 50
+			}
+		]);
+	});
+
+	it('fetchFlightForAirport appends currency (non-USD) and maxStops (0|1|2) query params', async () => {
+		const flight = makeFlightResult({ origin: 'DEN', destination: 'LAX', price: 199 });
+		const fetchMock = vi.fn().mockResolvedValue(makeFetchResponse([flight]));
+		global.fetch = fetchMock;
+
+		await fetchFlightForAirport(
+			'DEN',
+			'LAX',
+			'2025-08-14',
+			'2025-08-17',
+			false,
+			1,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{ currency: 'EUR', maxStops: 0 }
+		);
+		expect(fetchMock.mock.calls[0][0]).toContain('&currency=EUR');
+		expect(fetchMock.mock.calls[0][0]).toContain('&maxStops=0');
+
+		await fetchFlightForAirport(
+			'DEN',
+			'LAX',
+			'2025-08-14',
+			'2025-08-17',
+			false,
+			1,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{ currency: 'USD', maxStops: null }
+		);
+		expect(fetchMock.mock.calls[1][0]).not.toContain('currency=');
+		expect(fetchMock.mock.calls[1][0]).not.toContain('maxStops=');
+	});
+
+	it('searchFlightsForComp retains up to 12 deduplicated itineraries sorted by price, plus returnDateUsed and currency', async () => {
+		const manyFlights = Array.from({ length: 15 }, (_, i) =>
+			makeFlightResult({
+				origin: 'DEN',
+				destination: 'LAX',
+				price: 500 - i * 20, // unsorted descending in API response
+				departureTime: `2026-08-14T${String(6 + (i % 12)).padStart(2, '0')}:00:00`,
+				arrivalTime: `2026-08-14T${String(9 + (i % 12)).padStart(2, '0')}:00:00`
+			})
+		);
+		// Include an exact duplicate of the cheapest flight
+		const duplicate = { ...manyFlights[14] };
+
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValue(
+				makeFetchResponse([...manyFlights, duplicate], 'https://flights.google.com')
+			);
+		global.fetch = fetchMock;
+
+		const comp = makeEnrichedCompetition({
+			start_date: '2026-08-15',
+			end_date: '2026-08-16',
+			wcif: {
+				onTheSpotRegistration: false,
+				competitorLimit: 100,
+				competitorCount: 50,
+				registrationStatus: 'open',
+				scheduleStartTime: '2026-08-15T16:00:00Z',
+				scheduleEndTime: '2026-08-16T22:00:00Z',
+				venueTimezone: 'America/Los_Angeles'
+			}
+		});
+
+		const result = await searchFlightsForComp(
+			comp,
+			['DEN'],
+			1,
+			false,
+			undefined,
+			undefined,
+			undefined,
+			{
+				currency: 'CAD',
+				maxStops: 1,
+				allowSameDayReturn: true
+			}
+		);
+
+		expect(result.currency).toBe('CAD');
+		expect(result.returnDateUsed).toBe('2026-08-16');
+		expect(result.itineraries).toBeDefined();
+		expect(result.itineraries!.length).toBe(12);
+		const prices = result.itineraries!.map((item) => item.flight.price);
+		expect(prices).toEqual([...prices].sort((a, b) => a - b));
+		expect(prices[0]).toBe(220);
+		expect(fetchMock.mock.calls[0][0]).toContain('&returnDate=2026-08-16');
+		expect(fetchMock.mock.calls[0][0]).toContain('&currency=CAD');
+		expect(fetchMock.mock.calls[0][0]).toContain('&maxStops=1');
+	});
+
+	it('searchFlightsForComp uses activeEvents and arrivalBufferMinutes for Mode A widening', async () => {
+		const queriedDates: string[] = [];
+		global.fetch = vi.fn().mockImplementation((url: string) => {
+			const departDate = new URL(url, 'http://localhost').searchParams.get('departDate')!;
+			queriedDates.push(departDate);
+			const flight = makeFlightResult({
+				origin: 'DEN',
+				destination: 'LAX',
+				price: 250,
+				// Day-1 arrives 11:00 local; day-2 arrives 18:00 day before
+				arrivalTime: departDate === '2026-08-14' ? '2026-08-15T11:00:00' : '2026-08-14T18:00:00'
+			});
+			return Promise.resolve(makeFetchResponse([flight]));
+		});
+
+		const comp = makeEnrichedCompetition({
+			start_date: '2026-08-15',
+			end_date: '2026-08-16',
+			wcif: {
+				onTheSpotRegistration: false,
+				competitorLimit: 100,
+				competitorCount: 50,
+				registrationStatus: 'open',
+				scheduleStartTime: '2026-08-15T16:00:00Z', // 09:00 PDT
+				scheduleEndTime: '2026-08-16T23:00:00Z',
+				venueTimezone: 'America/Los_Angeles',
+				eventSchedules: {
+					'333': {
+						eventId: '333',
+						round1StartTime: '2026-08-15T16:00:00Z', // 09:00 PDT
+						firstStartTime: '2026-08-15T16:00:00Z',
+						lastEndTime: '2026-08-15T19:00:00Z',
+						rounds: []
+					},
+					'444': {
+						eventId: '444',
+						round1StartTime: '2026-08-15T20:00:00Z', // 13:00 PDT
+						firstStartTime: '2026-08-15T20:00:00Z',
+						lastEndTime: '2026-08-16T20:00:00Z',
+						rounds: []
+					}
+				}
+			}
+		});
+
+		// With activeEvents=['444'] and 60m buffer (11:00 + 60m = 12:00 <= 13:00), day-1 is in-time → no widening
+		const res444 = await searchFlightsForComp(
+			comp,
+			['DEN'],
+			1,
+			false,
+			undefined,
+			undefined,
+			undefined,
+			{
+				activeEvents: ['444'],
+				arrivalBufferMinutes: 60
+			}
+		);
+		expect(res444.primary!.daysBefore).toBe(1);
+		expect(queriedDates).toEqual(['2026-08-14']);
+
+		// With 150m buffer (11:00 + 150m = 13:30 > 13:00), day-1 is late → widens to day-2
+		queriedDates.length = 0;
+		const resLate = await searchFlightsForComp(
+			comp,
+			['DEN'],
+			1,
+			false,
+			undefined,
+			undefined,
+			undefined,
+			{
+				activeEvents: ['444'],
+				arrivalBufferMinutes: 150
+			}
+		);
+		expect(resLate.primary!.daysBefore).toBe(2);
+		expect(queriedDates).toEqual(['2026-08-14', '2026-08-13']);
+	});
+
+	it('fetchFlightsForCompetitions threads getCompOptions overrides per competition', async () => {
+		const requestedReturnDates: Record<string, string> = {};
+		global.fetch = vi.fn().mockImplementation((url: string) => {
+			const parsed = new URL(url, 'http://localhost');
+			const departDate = parsed.searchParams.get('departDate')!;
+			const returnDate = parsed.searchParams.get('returnDate')!;
+			requestedReturnDates[departDate] = returnDate;
+			const flight = makeFlightResult({ origin: 'DEN', destination: 'LAX', price: 200 });
+			return Promise.resolve(makeFetchResponse([flight]));
+		});
+
+		const compA = makeEnrichedCompetition({
+			id: 'CompA',
+			start_date: '2026-08-15',
+			end_date: '2026-08-16',
+			latitude_degrees: 34,
+			longitude_degrees: -118
+		});
+		const compB = makeEnrichedCompetition({
+			id: 'CompB',
+			start_date: '2026-09-12',
+			end_date: '2026-09-13',
+			latitude_degrees: 34,
+			longitude_degrees: -118
+		});
+		const distances = new Map([
+			['CompA', 2000],
+			['CompB', 2000]
+		]);
+
+		const res = await fetchFlightsForCompetitions(
+			[compA, compB],
+			['DEN'],
+			distances,
+			500,
+			vi.fn(),
+			1,
+			undefined,
+			false,
+			undefined,
+			undefined,
+			{
+				currency: 'GBP',
+				getCompOptions: (c) => (c.id === 'CompA' ? { leaveEarlyLocal: '2026-08-15T18:00:00' } : {})
+			}
+		);
+
+		expect(res.get('CompA')?.returnDateUsed).toBe('2026-08-15');
+		expect(res.get('CompA')?.currency).toBe('GBP');
+		expect(res.get('CompB')?.returnDateUsed).toBe('2026-09-14');
+		expect(requestedReturnDates['2026-08-14']).toBe('2026-08-15');
+		expect(requestedReturnDates['2026-09-11']).toBe('2026-09-14');
+	});
+});
+
+describe('selectFilteredFlight', () => {
+	const comp = makeEnrichedCompetition({
+		start_date: '2026-08-15',
+		end_date: '2026-08-16',
+		wcif: {
+			onTheSpotRegistration: false,
+			competitorLimit: 100,
+			competitorCount: 50,
+			registrationStatus: 'open',
+			scheduleStartTime: '2026-08-15T16:00:00Z', // 09:00 PDT
+			scheduleEndTime: '2026-08-16T23:00:00Z',
+			venueTimezone: 'America/Los_Angeles',
+			eventSchedules: {
+				'333': {
+					eventId: '333',
+					round1StartTime: '2026-08-15T16:00:00Z', // 09:00 PDT
+					firstStartTime: '2026-08-15T16:00:00Z',
+					lastEndTime: '2026-08-15T19:00:00Z',
+					rounds: []
+				},
+				'222': {
+					eventId: '222',
+					round1StartTime: '2026-08-15T18:00:00Z', // 11:00 PDT
+					firstStartTime: '2026-08-15T18:00:00Z',
+					lastEndTime: '2026-08-15T21:00:00Z',
+					rounds: []
+				},
+				'444': {
+					eventId: '444',
+					round1StartTime: '2026-08-15T21:00:00Z', // 14:00 PDT
+					firstStartTime: '2026-08-15T21:00:00Z',
+					lastEndTime: '2026-08-16T21:00:00Z',
+					rounds: []
+				}
+			}
+		}
+	});
+
+	const makeAirportFlight = (
+		overrides: Partial<ReturnType<typeof makeFlightResult>> & { daysBefore?: number }
+	) => {
+		const { daysBefore = 1, ...flightOverrides } = overrides;
+		return {
+			flight: makeFlightResult(flightOverrides),
+			fetchedAt: '2026-08-14T00:00:00Z',
+			fallbackUrl: 'https://flights.google.com',
+			daysBefore
+		};
+	};
+
+	it('filters by maxPrice and maxStops and updates primary, cheaperAlt, and cheaperFromAlt', () => {
+		const jfkLaxOneStop = makeAirportFlight({
+			origin: 'JFK',
+			destination: 'LAX',
+			price: 300,
+			stops: 1,
+			arrivalTime: '2026-08-14T20:00:00'
+		});
+		const jfkLaxNonstop = makeAirportFlight({
+			origin: 'JFK',
+			destination: 'LAX',
+			price: 420,
+			stops: 0,
+			arrivalTime: '2026-08-14T21:00:00'
+		});
+		const jfkBurNonstop = makeAirportFlight({
+			origin: 'JFK',
+			destination: 'BUR',
+			price: 260,
+			stops: 0,
+			arrivalTime: '2026-08-14T19:00:00'
+		});
+		const ewrLaxNonstop = makeAirportFlight({
+			origin: 'EWR',
+			destination: 'LAX',
+			price: 350,
+			stops: 0,
+			arrivalTime: '2026-08-14T20:00:00'
+		});
+
+		const data = {
+			primary: jfkLaxOneStop,
+			cheaperAlt: jfkBurNonstop,
+			cheaperFromAlt: null,
+			fallbackUrl: 'https://flights.google.com',
+			itineraries: [jfkBurNonstop, jfkLaxOneStop, ewrLaxNonstop, jfkLaxNonstop]
+		};
+
+		// maxStops=0 drops jfkLaxOneStop ($300), promoting jfkLaxNonstop ($420) and exposing ewrLaxNonstop ($350) as cheaperFromAlt
+		const nonstopOnly = selectFilteredFlight(data, comp, {
+			maxStops: 0,
+			primaryHome: 'JFK'
+		});
+		expect(nonstopOnly.primary?.flight.price).toBe(420);
+		expect(nonstopOnly.primary?.flight.stops).toBe(0);
+		expect(nonstopOnly.cheaperAlt?.flight.destination).toBe('BUR');
+		expect(nonstopOnly.cheaperFromAlt?.flight.origin).toBe('EWR');
+		expect(nonstopOnly.isLate).toBe(false);
+		expect(nonstopOnly.missedEvents).toEqual([]);
+
+		// maxPrice=360 drops jfkLaxNonstop ($420) too → jfkBurNonstop ($260) becomes primary
+		const budget = selectFilteredFlight(data, comp, {
+			maxStops: 0,
+			maxPrice: 360,
+			primaryHome: 'JFK'
+		});
+		expect(budget.primary?.flight.destination).toBe('BUR');
+		expect(budget.primary?.flight.price).toBe(260);
+		expect(budget.cheaperAlt).toBeNull();
+	});
+
+	it('falls back to primary/cheaperAlt/cheaperFromAlt when itineraries is missing', () => {
+		const primary = makeAirportFlight({
+			origin: 'JFK',
+			destination: 'LAX',
+			price: 500,
+			stops: 1,
+			arrivalTime: '2026-08-14T18:00:00'
+		});
+		const cheaperAlt = makeAirportFlight({
+			origin: 'JFK',
+			destination: 'BUR',
+			price: 250,
+			stops: 0,
+			arrivalTime: '2026-08-14T18:00:00'
+		});
+		const data = {
+			primary,
+			cheaperAlt,
+			cheaperFromAlt: null,
+			fallbackUrl: null
+		};
+
+		const filtered = selectFilteredFlight(data, comp, { maxPrice: 300, primaryHome: 'JFK' });
+		expect(filtered.primary?.flight.destination).toBe('BUR');
+		expect(filtered.primary?.flight.price).toBe(250);
+	});
+
+	it('returns nulls and empty missedEvents when no itinerary passes filters', () => {
+		const data = {
+			primary: makeAirportFlight({ price: 400, stops: 1 }),
+			cheaperAlt: null,
+			cheaperFromAlt: null,
+			fallbackUrl: null
+		};
+		const res = selectFilteredFlight(data, comp, { maxPrice: 200 });
+		expect(res).toEqual({
+			primary: null,
+			cheaperAlt: null,
+			cheaperFromAlt: null,
+			isLate: false,
+			missedEvents: []
+		});
+	});
+
+	it('computes isLate and missedEvents using activeEvents and arrivalBufferMinutes', () => {
+		// Arrives 10:30 PDT: with 45m buffer → 11:15 PDT (misses 333 at 09:00 and 222 at 11:00, catches 444 at 14:00)
+		const lateFlight = makeAirportFlight({
+			origin: 'JFK',
+			destination: 'LAX',
+			price: 220,
+			arrivalTime: '2026-08-15T10:30:00'
+		});
+		const data = {
+			primary: lateFlight,
+			cheaperAlt: null,
+			cheaperFromAlt: null,
+			fallbackUrl: null,
+			itineraries: [lateFlight]
+		};
+
+		const allEventsRes = selectFilteredFlight(data, comp, {
+			arrivalBufferMinutes: 45,
+			primaryHome: 'JFK'
+		});
+		expect(allEventsRes.isLate).toBe(true);
+		expect(allEventsRes.missedEvents).toEqual(['333', '222']);
+
+		// With only 444 active, 11:15 <= 14:00 → not late and no missed events
+		const only444Res = selectFilteredFlight(data, comp, {
+			activeEvents: ['444'],
+			arrivalBufferMinutes: 45,
+			primaryHome: 'JFK'
+		});
+		expect(only444Res.isLate).toBe(false);
+		expect(only444Res.missedEvents).toEqual([]);
+	});
+
+	it('prefers primaryHome+in-time, then primaryHome+late, then any+in-time, then any+late', () => {
+		const jfkLate = makeAirportFlight({
+			origin: 'JFK',
+			destination: 'LAX',
+			price: 300,
+			arrivalTime: '2026-08-15T12:00:00'
+		});
+		const ewrInTime = makeAirportFlight({
+			origin: 'EWR',
+			destination: 'LAX',
+			price: 250,
+			arrivalTime: '2026-08-14T20:00:00'
+		});
+		const data = {
+			primary: jfkLate,
+			cheaperAlt: null,
+			cheaperFromAlt: ewrInTime,
+			fallbackUrl: null,
+			itineraries: [ewrInTime, jfkLate]
+		};
+
+		// primaryHome='JFK' prefers jfkLate over ewrInTime
+		const res = selectFilteredFlight(data, comp, { primaryHome: 'JFK' });
+		expect(res.primary?.flight.origin).toBe('JFK');
+		expect(res.isLate).toBe(true);
+		expect(res.cheaperFromAlt?.flight.origin).toBe('EWR');
+	});
+});
+
+describe('fetchReturnFlights', () => {
+	beforeEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it('calls /api/flights as one-way (without returnDate) and passes non-USD currency & maxStops', async () => {
+		const retFlight = makeFlightResult({
+			origin: 'LAX',
+			destination: 'DEN',
+			departureTime: '2026-08-16T19:30:00',
+			arrivalTime: '2026-08-16T22:45:00',
+			price: 180,
+			currency: 'EUR'
+		});
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValue(makeFetchResponse([retFlight], 'https://flights.google.com/ret'));
+		global.fetch = fetchMock;
+
+		const res = await fetchReturnFlights('LAX', 'DEN', '2026-08-16', 'EUR', 1);
+
+		const calledUrl = fetchMock.mock.calls[0][0] as string;
+		expect(calledUrl).toContain('origin=LAX');
+		expect(calledUrl).toContain('destination=DEN');
+		expect(calledUrl).toContain('departDate=2026-08-16');
+		expect(calledUrl).not.toContain('returnDate=');
+		expect(calledUrl).toContain('currency=EUR');
+		expect(calledUrl).toContain('maxStops=1');
+		expect(res.flights).toEqual([retFlight]);
+		expect(res.fallbackUrl).toBe('https://flights.google.com/ret');
+	});
+
+	it('preserves fallbackUrl on HTTP error and returns empty flights on abort', async () => {
+		global.fetch = vi.fn().mockResolvedValue({
+			ok: false,
+			status: 503,
+			json: async () => ({ fallbackUrl: 'https://flights.google.com/fallback' })
+		} as unknown as Response);
+
+		const errRes = await fetchReturnFlights('LAX', 'DEN', '2026-08-16');
+		expect(errRes).toEqual({
+			flights: [],
+			fallbackUrl: 'https://flights.google.com/fallback'
+		});
+
+		const controller = new AbortController();
+		controller.abort();
+		const abortRes = await fetchReturnFlights(
+			'LAX',
+			'DEN',
+			'2026-08-16',
+			'USD',
+			null,
+			controller.signal
+		);
+		expect(abortRes).toEqual({ flights: [], fallbackUrl: null });
+	});
+});
+
+describe('filterCatchableReturnFlights', () => {
+	it('keeps flights departing at or after cutoffLocal + departureBufferMinutes and drops empty departureTime', () => {
+		const flights = [
+			makeFlightResult({ departureTime: '', price: 100 }),
+			makeFlightResult({ departureTime: '2026-08-16T17:59:00', price: 150 }),
+			makeFlightResult({ departureTime: '2026-08-16T18:00:00', price: 200 }),
+			makeFlightResult({ departureTime: '2026-08-16T19:45:00', price: 220 }),
+			makeFlightResult({ departureTime: '2026-08-17T07:00:00', price: 250 })
+		];
+
+		// cutoff 16:00 + default 120m = 18:00
+		const catchable = filterCatchableReturnFlights(flights, '2026-08-16T16:00:00');
+		expect(catchable.map((f) => f.price)).toEqual([200, 220, 250]);
+
+		// custom 90m buffer: cutoff 16:00 + 90m = 17:30
+		const catchable90 = filterCatchableReturnFlights(flights, '2026-08-16T16:00:00', 90);
+		expect(catchable90.map((f) => f.price)).toEqual([150, 200, 220, 250]);
 	});
 });

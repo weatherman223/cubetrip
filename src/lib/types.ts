@@ -27,4 +27,8 @@ export interface CompFlightData {
 	fallbackUrl: string | null;
 	/** Nearest airport IATA when primary flight uses a farther fallback airport */
 	nearestAirportIata?: string;
+	itineraries?: AirportFlight[];
+	returnDateUsed?: string;
+	returnItineraries?: FlightResult[];
+	currency?: string;
 }

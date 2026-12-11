@@ -1,12 +1,18 @@
 <script lang="ts">
 	import { preferences } from '$lib/stores/preferences.svelte';
-	import type { DistanceUnit } from '$lib/stores/preferences.svelte';
+	import type {
+		DistanceUnit,
+		EventMatchMode,
+		SupportedCurrency
+	} from '$lib/stores/preferences.svelte';
 	import type { Airport } from '$lib/types';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { resolve } from '$app/paths';
 	import AirportAutocomplete from './AirportAutocomplete.svelte';
 	import DistanceLimitSlider from './DistanceLimitSlider.svelte';
 	import CountryFilter from './CountryFilter.svelte';
+	import FlightFilters from './FlightFilters.svelte';
+	import EventIcon from './EventIcon.svelte';
 	import { ALL_EVENT_IDS, EVENT_NAMES } from '$lib/utils/events';
 	import { findNearbyAirports } from '$lib/utils/airport-lookup';
 
@@ -27,6 +33,13 @@
 	let skipClosedFlights = $state(true);
 	let maxDistanceKm = $state(20037);
 	let allowedCountries = $state<string[]>([]);
+	let currency = $state<SupportedCurrency>('USD');
+	let maxPrice = $state<number | null>(null);
+	let maxStops = $state<0 | 1 | null>(null);
+	let eventMatchMode = $state<EventMatchMode>('any');
+	let allowSameDayReturn = $state(false);
+	let arrivalBufferMinutes = $state(90);
+	let departureBufferMinutes = $state(120);
 
 	$effect(() => {
 		if (open) {
@@ -46,6 +59,13 @@
 			skipClosedFlights = p.skipClosedFlights;
 			maxDistanceKm = p.maxDistanceKm;
 			allowedCountries = [...p.allowedCountries];
+			currency = p.currency;
+			maxPrice = p.maxPrice;
+			maxStops = p.maxStops;
+			eventMatchMode = p.eventMatchMode;
+			allowSameDayReturn = p.allowSameDayReturn;
+			arrivalBufferMinutes = p.arrivalBufferMinutes;
+			departureBufferMinutes = p.departureBufferMinutes;
 		}
 	});
 
@@ -87,7 +107,14 @@
 		}
 	}
 
+	function clampBuffer(value: number, fallback: number): number {
+		if (!Number.isFinite(value)) return fallback;
+		return Math.max(0, Math.min(360, Math.round(value)));
+	}
+
 	function handleSave() {
+		const normalizedMaxPrice =
+			maxPrice !== null && Number.isFinite(maxPrice) && maxPrice > 0 ? Math.round(maxPrice) : null;
 		preferences.update({
 			homeAirport,
 			homeLatitude: homeLat,
@@ -100,7 +127,14 @@
 			maxDaysBeforeComp: Math.max(1, Math.min(7, Math.round(maxDaysBeforeComp))),
 			skipClosedFlights,
 			maxDistanceKm,
-			allowedCountries
+			allowedCountries,
+			currency,
+			maxPrice: normalizedMaxPrice,
+			maxStops,
+			eventMatchMode,
+			allowSameDayReturn,
+			arrivalBufferMinutes: clampBuffer(arrivalBufferMinutes, 90),
+			departureBufferMinutes: clampBuffer(departureBufferMinutes, 120)
 		});
 		onClose();
 	}
@@ -389,6 +423,22 @@
 						homeAirportSet={homeAirport !== null}
 						onChange={(km) => (maxDistanceKm = km)}
 					/>
+					<FlightFilters
+						{maxPrice}
+						{maxStops}
+						{allowSameDayReturn}
+						{currency}
+						onChange={(partial) => {
+							if ('maxPrice' in partial && partial.maxPrice !== undefined)
+								maxPrice = partial.maxPrice;
+							if ('maxStops' in partial && partial.maxStops !== undefined)
+								maxStops = partial.maxStops;
+							if ('allowSameDayReturn' in partial && partial.allowSameDayReturn !== undefined)
+								allowSameDayReturn = partial.allowSameDayReturn;
+							if ('currency' in partial && partial.currency !== undefined)
+								currency = partial.currency;
+						}}
+					/>
 					<CountryFilter
 						selected={allowedCountries}
 						onChange={(next) => (allowedCountries = next)}
@@ -397,10 +447,49 @@
 
 				<!-- Default Event Filters -->
 				<div>
-					<p class="mb-1.5 font-mono text-[10px] tracking-widest text-airline-amber uppercase">
-						DEFAULT EVENT FILTERS
+					<div class="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+						<p class="font-mono text-[10px] tracking-widest text-airline-amber uppercase">
+							DEFAULT EVENT FILTERS
+						</p>
+						<div class="flex items-center gap-2">
+							<span class="font-mono text-[9px] tracking-widest text-slate-400 uppercase">
+								MY EVENTS MATCH
+							</span>
+							<div
+								role="group"
+								aria-label="My events match mode"
+								class="inline-flex rounded-lg border border-airline-slate/40 bg-airline-midnight p-0.5"
+							>
+								<button
+									type="button"
+									aria-pressed={eventMatchMode === 'any'}
+									onclick={() => (eventMatchMode = 'any')}
+									class="cursor-pointer rounded-md px-2 py-0.5 font-mono text-[10px] font-semibold tracking-wider transition-all
+										{eventMatchMode === 'any'
+										? 'bg-airline-amber text-airline-midnight shadow-sm'
+										: 'text-slate-400 hover:text-white'}"
+								>
+									ANY
+								</button>
+								<button
+									type="button"
+									aria-pressed={eventMatchMode === 'all'}
+									onclick={() => (eventMatchMode = 'all')}
+									class="cursor-pointer rounded-md px-2 py-0.5 font-mono text-[10px] font-semibold tracking-wider transition-all
+										{eventMatchMode === 'all'
+										? 'bg-airline-amber text-airline-midnight shadow-sm'
+										: 'text-slate-400 hover:text-white'}"
+								>
+									ALL
+								</button>
+							</div>
+						</div>
+					</div>
+					<p class="mb-2 text-[10px] text-slate-500">
+						Pre-select these events each time you visit ({eventMatchMode === 'all'
+							? 'match all selected'
+							: 'match any selected'})
 					</p>
-					<p class="mb-2 text-[10px] text-slate-500">Pre-select these events each time you visit</p>
 					<div class="flex flex-wrap gap-1.5">
 						{#each ALL_EVENT_IDS as eventId (eventId)}
 							{@const isSelected = defaultEvents.has(eventId)}
@@ -412,10 +501,87 @@
 									? 'border-airline-amber bg-airline-amber text-airline-midnight'
 									: 'border-airline-slate/40 text-airline-slate-light hover:border-airline-slate-light hover:text-white'}"
 							>
-								<span class="cubing-icon event-{eventId} text-xs"></span>
+								<EventIcon {eventId} class="text-xs" />
 								<span class="tracking-wider">{EVENT_NAMES[eventId]}</span>
 							</button>
 						{/each}
+					</div>
+				</div>
+
+				<!-- Airport Buffers -->
+				<div class="space-y-3 rounded-lg border border-airline-slate/30 bg-airline-midnight/30 p-3">
+					<p class="font-mono text-[10px] tracking-widest text-airline-amber uppercase">
+						AIRPORT BUFFERS
+					</p>
+					<div>
+						<div class="mb-1 flex items-baseline justify-between gap-2">
+							<label
+								for="arrival-buffer-input"
+								class="font-mono text-[10px] tracking-widest text-airline-slate-light uppercase"
+							>
+								ARRIVAL BUFFER
+							</label>
+							<span class="font-mono text-[10px] text-slate-400">{arrivalBufferMinutes} min</span>
+						</div>
+						<p class="mb-1.5 text-[10px] text-slate-500">
+							Minimum minutes before your first event (transit &amp; check-in)
+						</p>
+						<div class="flex items-center gap-3">
+							<input
+								id="arrival-buffer-input"
+								type="number"
+								bind:value={arrivalBufferMinutes}
+								min="0"
+								max="360"
+								step="15"
+								class="w-20 rounded-lg border border-airline-slate bg-airline-midnight px-3 py-1.5 font-mono text-sm text-white transition-colors focus:border-airline-amber focus:outline-none"
+							/>
+							<span class="font-mono text-xs text-slate-400">min</span>
+							<input
+								type="range"
+								bind:value={arrivalBufferMinutes}
+								min="0"
+								max="360"
+								step="15"
+								class="radius-slider flex-1"
+								aria-label="Arrival buffer minutes"
+							/>
+						</div>
+					</div>
+					<div>
+						<div class="mb-1 flex items-baseline justify-between gap-2">
+							<label
+								for="departure-buffer-input"
+								class="font-mono text-[10px] tracking-widest text-airline-slate-light uppercase"
+							>
+								DEPARTURE BUFFER
+							</label>
+							<span class="font-mono text-[10px] text-slate-400">{departureBufferMinutes} min</span>
+						</div>
+						<p class="mb-1.5 text-[10px] text-slate-500">
+							Minimum minutes after your last event (or leave-early time) before return flight
+						</p>
+						<div class="flex items-center gap-3">
+							<input
+								id="departure-buffer-input"
+								type="number"
+								bind:value={departureBufferMinutes}
+								min="0"
+								max="360"
+								step="15"
+								class="w-20 rounded-lg border border-airline-slate bg-airline-midnight px-3 py-1.5 font-mono text-sm text-white transition-colors focus:border-airline-amber focus:outline-none"
+							/>
+							<span class="font-mono text-xs text-slate-400">min</span>
+							<input
+								type="range"
+								bind:value={departureBufferMinutes}
+								min="0"
+								max="360"
+								step="15"
+								class="radius-slider flex-1"
+								aria-label="Departure buffer minutes"
+							/>
+						</div>
 					</div>
 				</div>
 

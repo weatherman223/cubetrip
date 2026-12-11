@@ -2,6 +2,7 @@
 	import AirportAutocomplete from './AirportAutocomplete.svelte';
 	import DistanceLimitSlider from './DistanceLimitSlider.svelte';
 	import CountryFilter from './CountryFilter.svelte';
+	import FlightFilters from './FlightFilters.svelte';
 	import { preferences } from '$lib/stores/preferences.svelte';
 	import { findNearbyAirports } from '$lib/utils/airport-lookup';
 	import type { Airport } from '$lib/types';
@@ -324,6 +325,13 @@
 							unit={preferences.current.unit}
 							homeAirportSet={homeAirport !== null}
 							onChange={(km) => preferences.update({ maxDistanceKm: km })}
+						/>
+						<FlightFilters
+							maxPrice={preferences.current.maxPrice}
+							maxStops={preferences.current.maxStops}
+							allowSameDayReturn={preferences.current.allowSameDayReturn}
+							currency={preferences.current.currency}
+							onChange={(partial) => preferences.update(partial)}
 						/>
 						<CountryFilter
 							selected={preferences.current.allowedCountries}

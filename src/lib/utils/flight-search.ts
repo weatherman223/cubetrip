@@ -2,7 +2,7 @@ import type { EnrichedCompetition } from '$lib/server/wca/types';
 import type { FlightResult, FlightSearchResult } from '$lib/server/flights/types';
 import type { AirportFlight, CompFlightData } from '$lib/types';
 import { findNearestAirports } from './airport-lookup';
-import { utcToVenueLocal } from './dates';
+import { addMinutesToLocal, computeEffectiveWindow, getMissedEvents } from './enrich-wcif';
 
 interface FlightApiResponse extends FlightSearchResult {
 	fallbackUrl?: string;
@@ -32,19 +32,22 @@ export function shiftDate(dateStr: string, days: number): string {
 export function isFlightLate(
 	flight: Pick<FlightResult, 'arrivalTime'> & Partial<Pick<FlightResult, 'duration'>>,
 	comp: Pick<EnrichedCompetition, 'start_date' | 'wcif'>,
-	daysBefore?: number
+	daysBefore?: number,
+	options?: { activeEvents?: string[]; arrivalBufferMinutes?: number }
 ): boolean {
 	if (flight.arrivalTime) {
-		const scheduleStart = comp.wcif?.scheduleStartTime;
-		if (scheduleStart) {
+		if (comp.wcif) {
 			// WCIF times are UTC instants ("…Z"); Google arrival times are naive
-			// venue-local strings. Convert the schedule start into venue-local
-			// wall-clock time before comparing — a bare string compare is wrong
-			// by the venue's full UTC offset (in-time EU arrivals read as late,
-			// late US arrivals read as fine).
-			const tz = comp.wcif?.venueTimezone;
-			const startLocal = tz ? utcToVenueLocal(scheduleStart, tz) : scheduleStart;
-			return flight.arrivalTime > startLocal;
+			// venue-local strings. computeEffectiveWindow converts schedule start into
+			// venue-local wall-clock time before comparing against buffered arrival.
+			const win = computeEffectiveWindow(comp, options?.activeEvents);
+			if (win.startLocal) {
+				const effectiveArrival = addMinutesToLocal(
+					flight.arrivalTime,
+					options?.arrivalBufferMinutes ?? 0
+				);
+				return effectiveArrival > win.startLocal;
+			}
 		}
 		return flight.arrivalTime.split('T')[0] >= comp.start_date;
 	}
@@ -69,6 +72,50 @@ export function isFlightLate(
 }
 
 /**
+ * Compute the target return date for a competition based on leave-early overrides
+ * or same-day return eligibility. Defaults to the day after `comp.end_date`.
+ */
+export function computeTargetReturnDate(
+	comp: Pick<EnrichedCompetition, 'end_date' | 'wcif'>,
+	options?: {
+		activeEvents?: string[];
+		leaveEarlyLocal?: string | null;
+		allowSameDayReturn?: boolean;
+		departureBufferMinutes?: number;
+	}
+): string {
+	if (options?.leaveEarlyLocal && /^\d{4}-\d{2}-\d{2}/.test(options.leaveEarlyLocal)) {
+		return options.leaveEarlyLocal.slice(0, 10);
+	}
+	if (options?.allowSameDayReturn) {
+		const win = computeEffectiveWindow(comp, options.activeEvents);
+		if (
+			win.endLocal &&
+			win.endLocal.startsWith(comp.end_date) &&
+			addMinutesToLocal(win.endLocal, options.departureBufferMinutes ?? 120) <=
+				`${comp.end_date}T20:30:00`
+		) {
+			return comp.end_date;
+		}
+	}
+	return shiftDate(comp.end_date, 1);
+}
+
+export interface FlightSearchOptions {
+	currency?: string;
+	maxStops?: number | null;
+	activeEvents?: string[];
+	leaveEarlyLocal?: string | null;
+	allowSameDayReturn?: boolean;
+	arrivalBufferMinutes?: number;
+	departureBufferMinutes?: number;
+	getCompOptions?: (comp: EnrichedCompetition) => {
+		activeEvents?: string[];
+		leaveEarlyLocal?: string | null;
+	};
+}
+
+/**
  * Result of probing one origin→destination route:
  *   - `hit`   — scrape succeeded with inventory.
  *   - `empty` — scrape succeeded but found zero flights. Safe to skip this
@@ -80,7 +127,7 @@ export function isFlightLate(
  * flight — that's precisely the case the fallback exists for.
  */
 export type FetchFlightResult =
-	| { kind: 'hit'; result: AirportFlight }
+	| { kind: 'hit'; result: AirportFlight; itineraries?: AirportFlight[] }
 	| { kind: 'empty'; fallbackUrl: string | null }
 	| { kind: 'error'; fallbackUrl: string | null };
 
@@ -146,6 +193,87 @@ function isAbortError(err: unknown, signal?: AbortSignal): boolean {
 	return err instanceof Error && err.name === 'AbortError';
 }
 
+type FlightApiFetchOutcome =
+	| { ok: true; data: FlightApiResponse }
+	| { ok: false; aborted: boolean; fallbackUrl: string | null };
+
+function buildFlightsApiUrl(params: {
+	origin: string;
+	destination: string;
+	departDate: string;
+	returnDate?: string;
+	skipCache?: boolean;
+	currency?: string;
+	maxStops?: number | null;
+}): string {
+	const parts = [
+		`origin=${encodeURIComponent(params.origin)}`,
+		`destination=${encodeURIComponent(params.destination)}`,
+		`departDate=${encodeURIComponent(params.departDate)}`
+	];
+	if (params.returnDate) {
+		parts.push(`returnDate=${encodeURIComponent(params.returnDate)}`);
+	}
+	if (params.skipCache) {
+		parts.push('nocache=1');
+	}
+	const currency = params.currency?.toUpperCase();
+	if (currency && currency !== 'USD') {
+		parts.push(`currency=${encodeURIComponent(currency)}`);
+	}
+	if (params.maxStops === 0 || params.maxStops === 1 || params.maxStops === 2) {
+		parts.push(`maxStops=${params.maxStops}`);
+	}
+	return `/api/flights?${parts.join('&')}`;
+}
+
+async function fetchFlightsApi(url: string, signal?: AbortSignal): Promise<FlightApiFetchOutcome> {
+	if (signal?.aborted) {
+		return { ok: false, aborted: true, fallbackUrl: null };
+	}
+	for (let attempt = 0; attempt <= MAX_429_RETRIES; attempt++) {
+		if (signal?.aborted) {
+			return { ok: false, aborted: true, fallbackUrl: null };
+		}
+		try {
+			const res = await (signal ? fetch(url, { signal }) : fetch(url));
+			if (res.status === 429 && attempt < MAX_429_RETRIES) {
+				const delayMs = parseRetryAfterMs(res.headers);
+				const slept = await abortableSleep(delayMs, signal);
+				if (!slept) {
+					return { ok: false, aborted: true, fallbackUrl: null };
+				}
+				continue;
+			}
+			if (!res.ok) {
+				// 503 SCRAPE_UNAVAILABLE bodies still carry the Google Flights deep
+				// link (apiError extra) — keep it so the fallback link can render.
+				let body: { fallbackUrl?: string } | null = null;
+				try {
+					body = await res.json();
+				} catch {
+					body = null; // non-JSON error body (proxy 502, aborted response)
+				}
+				if (signal?.aborted) {
+					return { ok: false, aborted: true, fallbackUrl: null };
+				}
+				return { ok: false, aborted: false, fallbackUrl: body?.fallbackUrl ?? null };
+			}
+			const data: FlightApiResponse = await res.json();
+			if (signal?.aborted) {
+				return { ok: false, aborted: true, fallbackUrl: null };
+			}
+			return { ok: true, data };
+		} catch (err) {
+			if (isAbortError(err, signal)) {
+				return { ok: false, aborted: true, fallbackUrl: null };
+			}
+			return { ok: false, aborted: false, fallbackUrl: null };
+		}
+	}
+	return { ok: false, aborted: false, fallbackUrl: null };
+}
+
 /**
  * Pick the cheapest itinerary that arrives before the competition starts.
  * Falls back to `flights[0]` (cheapest overall) when no competition context
@@ -154,10 +282,11 @@ function isAbortError(err: unknown, signal?: AbortSignal): boolean {
 function pickBestFlight(
 	flights: FlightResult[],
 	comp: Pick<EnrichedCompetition, 'start_date' | 'wcif'> | undefined,
-	daysBefore: number
+	daysBefore: number,
+	lateOptions?: { activeEvents?: string[]; arrivalBufferMinutes?: number }
 ): FlightResult {
 	if (!comp) return flights[0];
-	const inTime = flights.filter((f) => !isFlightLate(f, comp, daysBefore));
+	const inTime = flights.filter((f) => !isFlightLate(f, comp, daysBefore, lateOptions));
 	if (inTime.length === 0) return flights[0];
 	return inTime.reduce((best, f) => (f.price < best.price ? f : best), inTime[0]);
 }
@@ -172,7 +301,13 @@ export async function fetchFlightForAirport(
 	onRouteEvent?: OnRouteEvent,
 	ctx?: RouteContext,
 	comp?: Pick<EnrichedCompetition, 'start_date' | 'wcif'>,
-	signal?: AbortSignal
+	signal?: AbortSignal,
+	options?: {
+		currency?: string;
+		maxStops?: number | null;
+		activeEvents?: string[];
+		arrivalBufferMinutes?: number;
+	}
 ): Promise<FetchFlightResult> {
 	if (signal?.aborted) {
 		return { kind: 'error', fallbackUrl: null };
@@ -182,73 +317,60 @@ export async function fetchFlightForAirport(
 		onRouteEvent({ ...e, compId: ctx.compId, compName: ctx.compName });
 	};
 	emit({ kind: 'start', origin: homeAirport, destination: destIata, daysBefore });
-	const cacheParam = skipCache ? '&nocache=1' : '';
-	const url = `/api/flights?origin=${homeAirport}&destination=${destIata}&departDate=${departDate}&returnDate=${returnDate}${cacheParam}`;
+	const url = buildFlightsApiUrl({
+		origin: homeAirport,
+		destination: destIata,
+		departDate,
+		returnDate,
+		skipCache,
+		currency: options?.currency,
+		maxStops: options?.maxStops
+	});
 
-	for (let attempt = 0; attempt <= MAX_429_RETRIES; attempt++) {
-		if (signal?.aborted) {
-			return { kind: 'error', fallbackUrl: null };
-		}
-		try {
-			const res = await (signal ? fetch(url, { signal }) : fetch(url));
-			if (res.status === 429 && attempt < MAX_429_RETRIES) {
-				const delayMs = parseRetryAfterMs(res.headers);
-				const slept = await abortableSleep(delayMs, signal);
-				if (!slept) {
-					return { kind: 'error', fallbackUrl: null };
-				}
-				continue;
-			}
-			if (!res.ok) {
-				// 503 SCRAPE_UNAVAILABLE bodies still carry the Google Flights deep
-				// link (apiError extra) — keep it so the fallback link can render.
-				let body: { fallbackUrl?: string } | null = null;
-				try {
-					body = await res.json();
-				} catch {
-					body = null; // non-JSON error body (proxy 502, aborted response)
-				}
-				if (signal?.aborted) {
-					return { kind: 'error', fallbackUrl: null };
-				}
-				emit({ kind: 'error', origin: homeAirport, destination: destIata, daysBefore });
-				return { kind: 'error', fallbackUrl: body?.fallbackUrl ?? null };
-			}
-			const data: FlightApiResponse = await res.json();
-			if (signal?.aborted) {
-				return { kind: 'error', fallbackUrl: null };
-			}
-			if (data.flights.length === 0) {
-				emit({ kind: 'empty', origin: homeAirport, destination: destIata, daysBefore });
-				return { kind: 'empty', fallbackUrl: data.fallbackUrl ?? null };
-			}
-			const chosen = pickBestFlight(data.flights, comp, daysBefore);
-			emit({
-				kind: 'hit',
-				origin: homeAirport,
-				destination: destIata,
-				daysBefore,
-				price: chosen.price
-			});
-			return {
-				kind: 'hit',
-				result: {
-					flight: chosen,
-					fetchedAt: data.fetchedAt,
-					fallbackUrl: data.fallbackUrl ?? null,
-					daysBefore
-				}
-			};
-		} catch (err) {
-			if (isAbortError(err, signal)) {
-				return { kind: 'error', fallbackUrl: null };
-			}
+	const outcome = await fetchFlightsApi(url, signal);
+	if (!outcome.ok) {
+		if (!outcome.aborted) {
 			emit({ kind: 'error', origin: homeAirport, destination: destIata, daysBefore });
-			return { kind: 'error', fallbackUrl: null };
 		}
+		return { kind: 'error', fallbackUrl: outcome.fallbackUrl };
 	}
 
-	return { kind: 'error', fallbackUrl: null };
+	const { data } = outcome;
+	if (data.flights.length === 0) {
+		emit({ kind: 'empty', origin: homeAirport, destination: destIata, daysBefore });
+		return { kind: 'empty', fallbackUrl: data.fallbackUrl ?? null };
+	}
+
+	const fallbackUrl = data.fallbackUrl ?? null;
+	const itineraries: AirportFlight[] = data.flights.map((flight) => ({
+		flight,
+		fetchedAt: data.fetchedAt,
+		fallbackUrl,
+		daysBefore
+	}));
+	const chosen = pickBestFlight(data.flights, comp, daysBefore, {
+		activeEvents: options?.activeEvents,
+		arrivalBufferMinutes: options?.arrivalBufferMinutes
+	});
+	const result = itineraries.find((item) => item.flight === chosen) ?? {
+		flight: chosen,
+		fetchedAt: data.fetchedAt,
+		fallbackUrl,
+		daysBefore
+	};
+
+	emit({
+		kind: 'hit',
+		origin: homeAirport,
+		destination: destIata,
+		daysBefore,
+		price: chosen.price
+	});
+	return {
+		kind: 'hit',
+		result,
+		itineraries
+	};
 }
 
 const INITIAL_AIRPORT_COUNT = 5;
@@ -256,12 +378,14 @@ const MAX_AIRPORT_COUNT = 20;
 const MIN_DAYS_BEFORE = 1;
 const MAX_DAYS_BEFORE = 7;
 const MAX_CONCURRENT_COMPS = 5;
+const MAX_RETAINED_ITINERARIES = 12;
 
 interface DayResult {
 	daysBefore: number;
 	primary: AirportFlight;
 	cheaperAlt: AirportFlight | null;
 	nearestAirportIata?: string;
+	itineraries: AirportFlight[];
 }
 
 /**
@@ -285,10 +409,17 @@ async function searchSingleDay(
 	onRouteEvent?: OnRouteEvent,
 	ctx?: RouteContext,
 	comp?: Pick<EnrichedCompetition, 'start_date' | 'wcif'>,
-	signal?: AbortSignal
+	signal?: AbortSignal,
+	options?: {
+		currency?: string;
+		maxStops?: number | null;
+		activeEvents?: string[];
+		arrivalBufferMinutes?: number;
+	}
 ): Promise<{ dayResult: DayResult | null; fallbackUrl: string | null }> {
 	let searched = 0;
 	const rawResults: AirportFlight[] = [];
+	const dayItineraries: AirportFlight[] = [];
 	let fallbackUrl: string | null = null;
 	let chunksSinceFirstHit = 0;
 
@@ -312,7 +443,8 @@ async function searchSingleDay(
 					onRouteEvent,
 					ctx,
 					comp,
-					signal
+					signal,
+					options
 				)
 			)
 		);
@@ -328,6 +460,7 @@ async function searchSingleDay(
 				if (!fallbackUrl) fallbackUrl = r.fallbackUrl;
 			} else {
 				rawResults.push(r.result);
+				dayItineraries.push(...(r.itineraries ?? [r.result]));
 				if (!fallbackUrl) fallbackUrl = r.result.fallbackUrl;
 			}
 		}
@@ -374,9 +507,14 @@ async function searchSingleDay(
 		nearestIata && nearestIata !== primary.flight.destination ? nearestIata : undefined;
 
 	return {
-		dayResult: { daysBefore, primary, cheaperAlt, nearestAirportIata },
+		dayResult: { daysBefore, primary, cheaperAlt, nearestAirportIata, itineraries: dayItineraries },
 		fallbackUrl
 	};
+}
+
+function itineraryKey(item: AirportFlight): string {
+	const f = item.flight;
+	return `${item.daysBefore}|${f.origin}|${f.destination}|${f.departureTime}|${f.arrivalTime}|${f.airline}|${f.stops}|${f.price}`;
 }
 
 interface OriginDayResult extends DayResult {
@@ -390,21 +528,51 @@ export async function searchFlightsForComp(
 	skipCache = false,
 	onDayProgress?: (daysCompleted: number, totalDays: number) => void,
 	onRouteEvent?: OnRouteEvent,
-	signal?: AbortSignal
+	signal?: AbortSignal,
+	options?: FlightSearchOptions
 ): Promise<CompFlightData> {
 	const ctx: RouteContext = {
 		compId: comp.id,
 		compName: comp.short_display_name || comp.short_name || comp.name
 	};
+	const perComp = options?.getCompOptions?.(comp);
+	const activeEvents = perComp?.activeEvents ?? options?.activeEvents;
+	const leaveEarlyLocal =
+		perComp?.leaveEarlyLocal !== undefined ? perComp.leaveEarlyLocal : options?.leaveEarlyLocal;
+	const currency = options?.currency?.toUpperCase() || 'USD';
+	const returnDate = computeTargetReturnDate(comp, {
+		activeEvents,
+		leaveEarlyLocal,
+		allowSameDayReturn: options?.allowSameDayReturn,
+		departureBufferMinutes: options?.departureBufferMinutes
+	});
+
 	if (homeAirports.length === 0 || signal?.aborted) {
-		return { primary: null, cheaperAlt: null, cheaperFromAlt: null, fallbackUrl: null };
+		return {
+			primary: null,
+			cheaperAlt: null,
+			cheaperFromAlt: null,
+			fallbackUrl: null,
+			itineraries: [],
+			returnDateUsed: returnDate,
+			currency
+		};
 	}
 
 	const userMax = Math.max(
 		MIN_DAYS_BEFORE,
 		Math.min(MAX_DAYS_BEFORE, Math.floor(maxDaysBeforeComp))
 	);
-	const returnDate = shiftDate(comp.end_date, 1);
+	const lateOptions = {
+		activeEvents,
+		arrivalBufferMinutes: options?.arrivalBufferMinutes
+	};
+	const daySearchOptions = {
+		currency,
+		maxStops: options?.maxStops,
+		activeEvents,
+		arrivalBufferMinutes: options?.arrivalBufferMinutes
+	};
 
 	// Per-origin config. Each origin gets its own allNearby (excluding itself so
 	// we don't search DEN→DEN) and its own noInventory set (a route proven empty
@@ -458,7 +626,8 @@ export async function searchFlightsForComp(
 				onRouteEvent,
 				ctx,
 				comp,
-				signal
+				signal,
+				daySearchOptions
 			);
 			if (signal?.aborted) break;
 			recordFallback(fallbackUrl);
@@ -476,7 +645,9 @@ export async function searchFlightsForComp(
 			// users picked their primary home for a reason, and the algorithm should
 			// give it the chance to find a non-late option before falling back.
 			const primaryInTime = thisDayResults.some(
-				(r) => r.origin === homeAirports[0] && !isFlightLate(r.primary.flight, comp, r.daysBefore)
+				(r) =>
+					r.origin === homeAirports[0] &&
+					!isFlightLate(r.primary.flight, comp, r.daysBefore, lateOptions)
 			);
 			if (primaryInTime) break;
 			// Mode A day-1 guard: if NO origin produced any result on day-1 (server
@@ -494,7 +665,10 @@ export async function searchFlightsForComp(
 			primary: null,
 			cheaperAlt: null,
 			cheaperFromAlt: null,
-			fallbackUrl: null
+			fallbackUrl: null,
+			itineraries: [],
+			returnDateUsed: returnDate,
+			currency
 		};
 	}
 
@@ -503,7 +677,10 @@ export async function searchFlightsForComp(
 			primary: null,
 			cheaperAlt: null,
 			cheaperFromAlt: null,
-			fallbackUrl: globalFallbackUrl
+			fallbackUrl: globalFallbackUrl,
+			itineraries: [],
+			returnDateUsed: returnDate,
+			currency
 		};
 	}
 
@@ -526,7 +703,9 @@ export async function searchFlightsForComp(
 	// all from the same daysBefore — picking cheapest within a tier preserves
 	// mode A's "latest departure that still arrives in time" guarantee too.
 	const primaryHome = homeAirports[0];
-	const inTime = allResults.filter((r) => !isFlightLate(r.primary.flight, comp, r.daysBefore));
+	const inTime = allResults.filter(
+		(r) => !isFlightLate(r.primary.flight, comp, r.daysBefore, lateOptions)
+	);
 	const byPrimaryPrice = (a: OriginDayResult, b: OriginDayResult) =>
 		a.primary.flight.price - b.primary.flight.price;
 	const fromPrimary = (pool: OriginDayResult[]) => pool.filter((r) => r.origin === primaryHome);
@@ -554,10 +733,29 @@ export async function searchFlightsForComp(
 	const primaryOrigin = chosen.primary.flight.origin;
 	const primaryDest = chosen.primary.flight.destination;
 	const altCandidates: AirportFlight[] = [];
+	const deduped = new Map<string, AirportFlight>();
 	for (const r of allResults) {
 		altCandidates.push(r.primary);
 		if (r.cheaperAlt) altCandidates.push(r.cheaperAlt);
+		for (const item of r.itineraries) {
+			const key = itineraryKey(item);
+			if (!deduped.has(key)) {
+				deduped.set(key, item);
+			}
+		}
 	}
+	const sortedItineraries = Array.from(deduped.values()).sort(
+		(a, b) => a.flight.price - b.flight.price
+	);
+	let itineraries = sortedItineraries.slice(0, MAX_RETAINED_ITINERARIES);
+	const chosenPrimaryKey = itineraryKey(chosen.primary);
+	if (!itineraries.some((item) => itineraryKey(item) === chosenPrimaryKey)) {
+		itineraries = [
+			...sortedItineraries.slice(0, MAX_RETAINED_ITINERARIES - 1),
+			chosen.primary
+		].sort((a, b) => a.flight.price - b.flight.price);
+	}
+
 	const cheaperAlt =
 		altCandidates
 			.filter(
@@ -583,8 +781,174 @@ export async function searchFlightsForComp(
 		cheaperAlt,
 		cheaperFromAlt,
 		fallbackUrl: chosen.primary.fallbackUrl ?? globalFallbackUrl,
-		nearestAirportIata: chosen.nearestAirportIata
+		nearestAirportIata: chosen.nearestAirportIata,
+		itineraries,
+		returnDateUsed: returnDate,
+		currency
 	};
+}
+
+/**
+ * Filter retained itineraries by client-side price, stop count, event schedule,
+ * arrival buffer, and primary home preference, returning updated primary/alt slots
+ * along with lateness and missed Round 1 event IDs.
+ */
+export function selectFilteredFlight(
+	data: CompFlightData,
+	comp: Pick<EnrichedCompetition, 'start_date' | 'wcif'>,
+	filters: {
+		maxPrice?: number | null;
+		maxStops?: number | null;
+		activeEvents?: string[];
+		arrivalBufferMinutes?: number;
+		primaryHome?: string | null;
+	}
+): {
+	primary: AirportFlight | null;
+	cheaperAlt: AirportFlight | null;
+	cheaperFromAlt: AirportFlight | null;
+	isLate: boolean;
+	missedEvents: string[];
+} {
+	const pool =
+		data.itineraries ??
+		[data.primary, data.cheaperAlt, data.cheaperFromAlt].filter((f): f is AirportFlight =>
+			Boolean(f)
+		);
+
+	const filtered = pool.filter((item) => {
+		if (
+			filters.maxPrice !== null &&
+			filters.maxPrice !== undefined &&
+			item.flight.price > filters.maxPrice
+		) {
+			return false;
+		}
+		if (
+			filters.maxStops !== null &&
+			filters.maxStops !== undefined &&
+			item.flight.stops > filters.maxStops
+		) {
+			return false;
+		}
+		return true;
+	});
+
+	if (filtered.length === 0) {
+		return {
+			primary: null,
+			cheaperAlt: null,
+			cheaperFromAlt: null,
+			isLate: false,
+			missedEvents: []
+		};
+	}
+
+	const lateOptions = {
+		activeEvents: filters.activeEvents,
+		arrivalBufferMinutes: filters.arrivalBufferMinutes
+	};
+	const inTime = filtered.filter((f) => !isFlightLate(f.flight, comp, f.daysBefore, lateOptions));
+	const primaryHome = filters.primaryHome ?? null;
+	const fromHome = (list: AirportFlight[]) =>
+		primaryHome ? list.filter((f) => f.flight.origin === primaryHome) : [];
+
+	const homeInTime = fromHome(inTime);
+	const homeAny = fromHome(filtered);
+	const primaryPool =
+		homeInTime.length > 0
+			? homeInTime
+			: homeAny.length > 0
+				? homeAny
+				: inTime.length > 0
+					? inTime
+					: filtered;
+
+	const primaryDest = data.primary?.flight.destination ?? null;
+	const destMatched = primaryDest
+		? primaryPool.filter((f) => f.flight.destination === primaryDest)
+		: [];
+	const selectionPool = destMatched.length > 0 ? destMatched : primaryPool;
+	const primary = [...selectionPool].sort((a, b) => a.flight.price - b.flight.price)[0];
+
+	const cheaperAlt =
+		filtered
+			.filter(
+				(f) =>
+					f !== primary &&
+					f.flight.destination !== primary.flight.destination &&
+					f.flight.price < primary.flight.price
+			)
+			.sort((a, b) => a.flight.price - b.flight.price)[0] ?? null;
+
+	const cheaperFromAlt =
+		filtered
+			.filter(
+				(f) =>
+					f !== primary &&
+					f.flight.destination === primary.flight.destination &&
+					f.flight.origin !== primary.flight.origin &&
+					f.flight.price < primary.flight.price
+			)
+			.sort((a, b) => a.flight.price - b.flight.price)[0] ?? null;
+
+	const isLate = isFlightLate(primary.flight, comp, primary.daysBefore, lateOptions);
+	const missedEvents = primary.flight.arrivalTime
+		? getMissedEvents(
+				primary.flight.arrivalTime,
+				comp,
+				filters.activeEvents,
+				filters.arrivalBufferMinutes ?? 0
+			)
+		: [];
+
+	return {
+		primary,
+		cheaperAlt,
+		cheaperFromAlt,
+		isLate,
+		missedEvents
+	};
+}
+
+/**
+ * Fetch one-way return flight itineraries from a competition airport back to a home airport.
+ */
+export async function fetchReturnFlights(
+	destIata: string,
+	homeIata: string,
+	returnDate: string,
+	currency = 'USD',
+	maxStops?: number | null,
+	signal?: AbortSignal
+): Promise<{ flights: FlightResult[]; fallbackUrl: string | null }> {
+	const url = buildFlightsApiUrl({
+		origin: destIata,
+		destination: homeIata,
+		departDate: returnDate,
+		currency,
+		maxStops
+	});
+	const outcome = await fetchFlightsApi(url, signal);
+	if (!outcome.ok) {
+		return { flights: [], fallbackUrl: outcome.fallbackUrl };
+	}
+	return {
+		flights: outcome.data.flights ?? [],
+		fallbackUrl: outcome.data.fallbackUrl ?? null
+	};
+}
+
+/**
+ * Keep return flights whose departure time is at or after `cutoffLocal + departureBufferMinutes`.
+ */
+export function filterCatchableReturnFlights(
+	flights: FlightResult[],
+	cutoffLocal: string,
+	departureBufferMinutes = 120
+): FlightResult[] {
+	const earliestDeparture = addMinutesToLocal(cutoffLocal, departureBufferMinutes);
+	return flights.filter((f) => Boolean(f.departureTime) && f.departureTime >= earliestDeparture);
 }
 
 export async function fetchFlightsForCompetitions(
@@ -597,7 +961,8 @@ export async function fetchFlightsForCompetitions(
 	onDayProgress?: (compId: string, daysCompleted: number, totalDays: number) => void,
 	skipClosed = false,
 	onRouteEvent?: OnRouteEvent,
-	signal?: AbortSignal
+	signal?: AbortSignal,
+	options?: FlightSearchOptions
 ): Promise<Map<string, CompFlightData>> {
 	const nonDriveable = comps.filter((c) => {
 		const dist = distances.get(c.id);
@@ -632,7 +997,8 @@ export async function fetchFlightsForCompetitions(
 						false,
 						onDayProgress ? (done, total) => onDayProgress(comp.id, done, total) : undefined,
 						onRouteEvent,
-						signal
+						signal,
+						options
 					);
 					if (signal?.aborted) return;
 					newFlights.set(comp.id, result);

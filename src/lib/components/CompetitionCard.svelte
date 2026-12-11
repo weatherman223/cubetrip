@@ -1,6 +1,8 @@
 <script lang="ts">
 	import type { EnrichedCompetition } from '$lib/server/wca/types';
 	import type { FlightResult } from '$lib/server/flights/types';
+	import { formatMoney, formatMinorCurrency } from '$lib/utils/currency';
+	import { EVENT_NAMES } from '$lib/utils/events';
 	import { getStatusTailwind } from '$lib/utils/status-display';
 	import EventIcon from './EventIcon.svelte';
 
@@ -21,7 +23,18 @@
 		nearestAirportIata = null,
 		dataFetchedAt = null,
 		onRefresh = null,
-		refreshStatus = null
+		refreshStatus = null,
+		currency = 'USD',
+		missedEvents = [],
+		activeEvents = [],
+		excludedEvents = [],
+		leaveEarlyLocal = null,
+		dirtySchedule = false,
+		isBookmarked = false,
+		onToggleBookmark = undefined,
+		onToggleEvent = undefined,
+		onRegenerateFlights = undefined,
+		onOpenDrawer = undefined
 	}: {
 		competition: EnrichedCompetition;
 		distance?: number | null;
@@ -40,6 +53,17 @@
 		dataFetchedAt?: string | null;
 		onRefresh?: ((compId: string) => void) | null;
 		refreshStatus?: 'wcif' | 'flights' | 'done' | 'partial' | 'error' | null;
+		currency?: string;
+		missedEvents?: string[];
+		activeEvents?: string[];
+		excludedEvents?: string[];
+		leaveEarlyLocal?: string | null;
+		dirtySchedule?: boolean;
+		isBookmarked?: boolean;
+		onToggleBookmark?: () => void;
+		onToggleEvent?: (compId: string, eventId: string) => void;
+		onRegenerateFlights?: (compId: string) => void;
+		onOpenDrawer?: (compId: string) => void;
 	} = $props();
 
 	function timeAgo(isoDate: string): string {
@@ -78,6 +102,18 @@
 			? `${Math.round(distance).toLocaleString()} ${unit === 'km' ? 'km' : 'mi'}`
 			: null
 	);
+
+	const formattedEntryFee = $derived(
+		competition.wcif?.baseEntryFee != null
+			? formatMinorCurrency(competition.wcif.baseEntryFee, competition.wcif.currencyCode ?? 'USD')
+			: null
+	);
+
+	function isEventExcluded(eventId: string): boolean {
+		if (excludedEvents.includes(eventId)) return true;
+		if (activeEvents.length > 0 && !activeEvents.includes(eventId)) return true;
+		return false;
+	}
 </script>
 
 <article
@@ -110,12 +146,28 @@
 						{competition.name}
 					</h3>
 				</div>
-				<!-- Status + refresh -->
+				<!-- Status + bookmark + refresh -->
 				<div class="mt-1 flex items-center gap-2">
 					<span class="status-dot inline-block h-2 w-2 rounded-full {statusConfig.dot}"></span>
 					<span class="font-mono text-[9px] tracking-wider text-slate-400"
 						>{statusConfig.label}</span
 					>
+					{#if onToggleBookmark}
+						<button
+							type="button"
+							onclick={onToggleBookmark}
+							aria-pressed={isBookmarked}
+							aria-label={isBookmarked
+								? `Remove ${competition.name} from saved trips`
+								: `Save ${competition.name} to saved trips`}
+							title={isBookmarked ? 'Saved trip' : 'Save trip'}
+							class="cursor-pointer rounded px-1 py-0.5 text-sm leading-none transition-colors {isBookmarked
+								? 'text-airline-amber'
+								: 'text-slate-300 hover:text-airline-amber'}"
+						>
+							<span aria-hidden="true">{isBookmarked ? '★' : '☆'}</span>
+						</button>
+					{/if}
 					{#if onRefresh}
 						{#if refreshStatus === 'wcif'}
 							<span class="font-mono text-[9px] text-airline-amber">
@@ -192,14 +244,60 @@
 						{/if}
 					</p>
 				</div>
+				{#if formattedEntryFee}
+					<div>
+						<p class="font-mono text-[10px] tracking-widest text-slate-400 uppercase">ENTRY</p>
+						<p
+							class="inline-block rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs font-semibold text-slate-700"
+						>
+							{formattedEntryFee}
+						</p>
+					</div>
+				{/if}
 			</div>
 
 			<!-- Events row -->
 			<div>
-				<p class="mb-1.5 font-mono text-[10px] tracking-widest text-slate-400 uppercase">EVENTS</p>
+				<div class="mb-1.5 flex flex-wrap items-center gap-2">
+					<p class="font-mono text-[10px] tracking-widest text-slate-400 uppercase">EVENTS</p>
+					{#if leaveEarlyLocal}
+						<span
+							class="rounded-full bg-airline-sky/15 px-2 py-0.5 font-mono text-[8px] font-semibold tracking-wider text-airline-sky"
+						>
+							LEAVE EARLY {leaveEarlyLocal.slice(11, 16)}
+						</span>
+					{/if}
+					{#if dirtySchedule}
+						<button
+							type="button"
+							onclick={() => onRegenerateFlights?.(competition.id)}
+							disabled={!onRegenerateFlights}
+							class="inline-flex cursor-pointer items-center gap-1 rounded-full bg-airline-amber px-2.5 py-0.5 font-mono text-[9px] font-bold tracking-wider text-airline-midnight uppercase shadow-sm transition-colors hover:bg-airline-amber-light disabled:cursor-default"
+						>
+							↻ RE-SEARCH FLIGHTS
+						</button>
+					{/if}
+				</div>
 				<div class="flex flex-wrap gap-1.5 text-lg text-slate-600">
 					{#each competition.event_ids as eventId (eventId)}
-						<EventIcon {eventId} />
+						{@const excluded = isEventExcluded(eventId)}
+						{@const label = EVENT_NAMES[eventId] ?? eventId}
+						{#if onToggleEvent}
+							<button
+								type="button"
+								onclick={() => onToggleEvent?.(competition.id, eventId)}
+								aria-pressed={!excluded}
+								aria-label="{label} ({excluded ? 'skipped' : 'attending'})"
+								title="{label} — {excluded ? 'click to include' : 'click to skip'}"
+								class="inline-flex cursor-pointer items-center rounded-md border px-1.5 py-0.5 text-base transition-all {excluded
+									? 'border-slate-200 bg-slate-100/60 text-slate-400 line-through opacity-40 hover:opacity-70'
+									: 'border-slate-300/80 bg-white text-slate-700 hover:border-airline-amber hover:text-slate-900'}"
+							>
+								<EventIcon {eventId} />
+							</button>
+						{:else}
+							<EventIcon {eventId} />
+						{/if}
 					{/each}
 				</div>
 			</div>
@@ -233,11 +331,15 @@
 
 				{#if cheapestFlight && !isDriveable}
 					<div class="text-center">
-						{#if hasConflict}
+						{#if hasConflict || missedEvents.length > 0}
 							<span
 								class="mb-1 inline-block rounded-full bg-airline-amber-dark px-2 py-0.5 font-mono text-[8px] font-semibold tracking-wider text-white"
 							>
-								⚠ ARRIVES LATE
+								{#if missedEvents.length > 0}
+									⚠ MISSES {missedEvents.map((id) => EVENT_NAMES[id] ?? id).join(', ')}
+								{:else}
+									⚠ ARRIVES LATE
+								{/if}
 							</span>
 						{:else if flightDaysBefore && flightDaysBefore > 1}
 							<span
@@ -248,7 +350,7 @@
 							</span>
 						{/if}
 						<p class="font-mono text-lg font-bold text-airline-amber">
-							${cheapestFlight.price}
+							{formatMoney(cheapestFlight.price, currency)}
 						</p>
 						<p class="font-mono text-[9px] font-semibold text-slate-500">
 							{cheapestFlight.origin} → {cheapestFlight.destination}
@@ -277,7 +379,8 @@
 								title="Same destination, cheaper if you depart from {cheaperFromAltFlight.origin}"
 							>
 								<p class="font-mono text-[9px] font-bold text-airline-sky">
-									${cheaperFromAltFlight.price} via {cheaperFromAltFlight.origin} → {cheaperFromAltFlight.destination}
+									{formatMoney(cheaperFromAltFlight.price, currency)} via {cheaperFromAltFlight.origin}
+									→ {cheaperFromAltFlight.destination}
 								</p>
 								<p class="text-[8px] text-slate-400">
 									Cheaper from {cheaperFromAltFlight.origin}
@@ -290,7 +393,8 @@
 								title="Cheaper if you fly into {cheaperAltFlight.destination} instead"
 							>
 								<p class="font-mono text-[9px] font-bold text-airline-open">
-									${cheaperAltFlight.price} via {cheaperAltFlight.origin} → {cheaperAltFlight.destination}
+									{formatMoney(cheaperAltFlight.price, currency)} via {cheaperAltFlight.origin} →
+									{cheaperAltFlight.destination}
 								</p>
 								<p class="text-[8px] text-slate-400">Cheaper but farther</p>
 							</div>
@@ -329,6 +433,16 @@
 							CHECK GOOGLE FLIGHTS →
 						</a>
 					</div>
+				{/if}
+
+				{#if onOpenDrawer}
+					<button
+						type="button"
+						onclick={() => onOpenDrawer?.(competition.id)}
+						class="cursor-pointer rounded-lg bg-airline-midnight px-3 py-1.5 font-mono text-[10px] font-semibold tracking-wider text-airline-amber uppercase transition-colors hover:bg-airline-navy"
+					>
+						DETAILS & FARES →
+					</button>
 				{/if}
 
 				<a

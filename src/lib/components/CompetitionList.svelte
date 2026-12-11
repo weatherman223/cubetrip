@@ -1,9 +1,25 @@
 <script lang="ts">
 	import type { EnrichedCompetition } from '$lib/server/wca/types';
-	import type { CompFlightData } from '$lib/types';
+	import type { FlightResult } from '$lib/server/flights/types';
+	import type { AirportFlight, CompFlightData } from '$lib/types';
 	import CompetitionCard from './CompetitionCard.svelte';
 	import StatusMessage from './StatusMessage.svelte';
 	import { isFlightLate } from '$lib/utils/flight-search';
+
+	type ExtendedCompFlightData = CompFlightData & {
+		itineraries?: AirportFlight[];
+		returnDateUsed?: string;
+		returnItineraries?: FlightResult[];
+		currency?: string;
+	};
+
+	interface FilteredCompFlightSelection {
+		primary: AirportFlight | null;
+		cheaperAlt: AirportFlight | null;
+		cheaperFromAlt: AirportFlight | null;
+		isLate: boolean;
+		missedEvents: string[];
+	}
 
 	let {
 		competitions,
@@ -19,7 +35,20 @@
 		dataFetchedAt = null,
 		onRefresh = null,
 		refreshStatuses = new Map(),
-		emptyMessage = null
+		emptyMessage = null,
+		currency = 'USD',
+		activeEventsByComp = new Map(),
+		excludedEventsByComp = new Map(),
+		leaveEarlyByComp = new Map(),
+		dirtyComps = new Set<string>(),
+		missedEventsByComp = new Map(),
+		conflictsByComp = new Map(),
+		bookmarkedIds = new Set<string>(),
+		onToggleBookmark = undefined,
+		onToggleEvent = undefined,
+		onRegenerateFlights = undefined,
+		onOpenDrawer = undefined,
+		filteredFlights = new Map()
 	}: {
 		competitions: EnrichedCompetition[];
 		loading: boolean;
@@ -28,7 +57,7 @@
 		distances?: Map<string, number>;
 		driveableRadius?: number;
 		unit?: string;
-		flights?: Map<string, CompFlightData>;
+		flights?: Map<string, ExtendedCompFlightData>;
 		flightsLoading?: boolean;
 		flightDayProgress?: Map<string, { daysCompleted: number; totalDays: number }>;
 		dataFetchedAt?: string | null;
@@ -37,6 +66,19 @@
 		/** Override for the zero-results copy — e.g. when filters (not the date
 		 * range) are what emptied the list. */
 		emptyMessage?: string | null;
+		currency?: string;
+		activeEventsByComp?: Map<string, string[]>;
+		excludedEventsByComp?: Map<string, string[]>;
+		leaveEarlyByComp?: Map<string, string | null>;
+		dirtyComps?: Set<string>;
+		missedEventsByComp?: Map<string, string[]>;
+		conflictsByComp?: Map<string, boolean>;
+		bookmarkedIds?: Set<string>;
+		onToggleBookmark?: (comp: EnrichedCompetition) => void;
+		onToggleEvent?: (compId: string, eventId: string) => void;
+		onRegenerateFlights?: (compId: string) => void;
+		onOpenDrawer?: (compId: string) => void;
+		filteredFlights?: Map<string, FilteredCompFlightSelection>;
 	} = $props();
 </script>
 
@@ -51,24 +93,44 @@
 		{#each competitions as competition (competition.id)}
 			{@const dist = distances.get(competition.id) ?? null}
 			{@const flightData = flights.get(competition.id)}
+			{@const filtered = filteredFlights.get(competition.id)}
 			{@const isDriveable = dist !== null && dist <= driveableRadius}
-			{@const primaryFlight = flightData?.primary ?? null}
+			{@const primaryFlight = filtered ? filtered.primary : (flightData?.primary ?? null)}
 			{@const flight = primaryFlight?.flight ?? null}
-			{@const conflict = !!(
-				primaryFlight && isFlightLate(primaryFlight.flight, competition, primaryFlight.daysBefore)
-			)}
+			{@const cheaperAltFlight = filtered
+				? (filtered.cheaperAlt?.flight ?? null)
+				: (flightData?.cheaperAlt?.flight ?? null)}
+			{@const cheaperFromAltFlight = filtered
+				? (filtered.cheaperFromAlt?.flight ?? null)
+				: (flightData?.cheaperFromAlt?.flight ?? null)}
+			{@const missedEvents = filtered
+				? filtered.missedEvents
+				: (missedEventsByComp.get(competition.id) ?? [])}
+			{@const conflict = conflictsByComp.has(competition.id)
+				? Boolean(conflictsByComp.get(competition.id))
+				: filtered
+					? filtered.isLate
+					: !!(
+							primaryFlight &&
+							isFlightLate(primaryFlight.flight, competition, primaryFlight.daysBefore)
+						)}
 			{@const dayProgress = flightDayProgress.get(competition.id) ?? null}
+			{@const activeEvents = activeEventsByComp.get(competition.id) ?? []}
+			{@const excludedEvents = excludedEventsByComp.get(competition.id) ?? []}
+			{@const leaveEarlyLocal = leaveEarlyByComp.get(competition.id) ?? null}
+			{@const dirtySchedule = dirtyComps.has(competition.id)}
+			{@const isBookmarked = bookmarkedIds.has(competition.id)}
 			<CompetitionCard
 				{competition}
 				distance={dist}
 				{isDriveable}
 				{unit}
 				cheapestFlight={flight}
-				flightFetchedAt={flightData?.primary?.fetchedAt ?? null}
-				flightDaysBefore={flightData?.primary?.daysBefore ?? null}
-				cheaperAltFlight={flightData?.cheaperAlt?.flight ?? null}
-				cheaperFromAltFlight={flightData?.cheaperFromAlt?.flight ?? null}
-				flightFallbackUrl={flightData?.fallbackUrl ?? null}
+				flightFetchedAt={primaryFlight?.fetchedAt ?? null}
+				flightDaysBefore={primaryFlight?.daysBefore ?? null}
+				{cheaperAltFlight}
+				{cheaperFromAltFlight}
+				flightFallbackUrl={primaryFlight?.fallbackUrl ?? flightData?.fallbackUrl ?? null}
 				flightLoading={flightsLoading && !isDriveable && !flightData}
 				flightDayProgress={dayProgress}
 				hasConflict={conflict}
@@ -76,6 +138,17 @@
 				{dataFetchedAt}
 				{onRefresh}
 				refreshStatus={refreshStatuses.get(competition.id) ?? null}
+				{currency}
+				{missedEvents}
+				{activeEvents}
+				{excludedEvents}
+				{leaveEarlyLocal}
+				{dirtySchedule}
+				{isBookmarked}
+				onToggleBookmark={onToggleBookmark ? () => onToggleBookmark(competition) : undefined}
+				{onToggleEvent}
+				{onRegenerateFlights}
+				{onOpenDrawer}
 			/>
 		{/each}
 	</div>

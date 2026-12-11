@@ -5,12 +5,17 @@
 	import {
 		fetchFlightsForCompetitions,
 		searchFlightsForComp,
-		isFlightLate,
+		selectFilteredFlight,
+		fetchReturnFlights,
 		type RouteEvent
 	} from '$lib/utils/flight-search';
+	import { findNearestAirports } from '$lib/utils/airport-lookup';
+	import { formatMoney } from '$lib/utils/currency';
 	import { enrichWCIF } from '$lib/utils/enrich-wcif';
 	import DateRangePicker from '$lib/components/DateRangePicker.svelte';
 	import CompetitionList from '$lib/components/CompetitionList.svelte';
+	import CompetitionDrawer from '$lib/components/CompetitionDrawer.svelte';
+	import SavedTripsModal from '$lib/components/SavedTripsModal.svelte';
 	import MapView from '$lib/components/MapView.svelte';
 	import EventFilter from '$lib/components/EventFilter.svelte';
 	import SortControl from '$lib/components/SortControl.svelte';
@@ -19,9 +24,16 @@
 	import LoadingScreen from '$lib/components/LoadingScreen.svelte';
 	import LoadingProgress from '$lib/components/LoadingProgress.svelte';
 	import FlightSearchFeed from '$lib/components/FlightSearchFeed.svelte';
+	import FlightFilters from '$lib/components/FlightFilters.svelte';
 	import DistanceLimitSlider from '$lib/components/DistanceLimitSlider.svelte';
 	import CountryFilter from '$lib/components/CountryFilter.svelte';
-	import { preferences, MAX_DISTANCE_KM } from '$lib/stores/preferences.svelte';
+	import {
+		preferences,
+		MAX_DISTANCE_KM,
+		type EventMatchMode,
+		type UserPreferences
+	} from '$lib/stores/preferences.svelte';
+	import { bookmarks, type BookmarkedComp } from '$lib/stores/bookmarks.svelte';
 	import { haversine, haversineMiles } from '$lib/utils/distance';
 	import { applyLocationFilters } from '$lib/utils/competition-filters';
 	import { untrack } from 'svelte';
@@ -36,15 +48,40 @@
 	function readUrlState() {
 		if (typeof window === 'undefined') return {};
 		const p = new URLSearchParams(window.location.search);
+		const rawEventMatch = p.get('eventMatch');
+		const rawMaxPrice = p.get('maxPrice');
+		const parsedMaxPrice = rawMaxPrice !== null ? Number(rawMaxPrice) : null;
+		const rawMaxStops = p.get('maxStops');
 		return {
 			sort: p.get('sort') as 'cost' | 'distance' | 'date' | 'name' | null,
 			view: p.get('view') as 'list' | 'map' | null,
 			events: p.get('events'),
+			eventMatch: (rawEventMatch === 'all' || rawEventMatch === 'any'
+				? rawEventMatch
+				: null) as EventMatchMode | null,
 			closed: p.get('closed'),
-			partial: p.get('partial')
+			partial: p.get('partial'),
+			maxPrice:
+				parsedMaxPrice !== null && Number.isFinite(parsedMaxPrice) && parsedMaxPrice > 0
+					? Math.round(parsedMaxPrice)
+					: null,
+			maxStops: (rawMaxStops === '0' ? 0 : rawMaxStops === '1' ? 1 : null) as 0 | 1 | null,
+			sameDay: p.get('sameDay')
 		};
 	}
 	const urlState = readUrlState();
+
+	// Apply URL-encoded flight/event filter overrides into preferences on load (shared links)
+	if (typeof window !== 'undefined') {
+		const urlPrefOverrides: Partial<UserPreferences> = {};
+		if (urlState.eventMatch) urlPrefOverrides.eventMatchMode = urlState.eventMatch;
+		if (urlState.maxPrice !== null) urlPrefOverrides.maxPrice = urlState.maxPrice;
+		if (urlState.maxStops !== null) urlPrefOverrides.maxStops = urlState.maxStops;
+		if (urlState.sameDay === '1') urlPrefOverrides.allowSameDayReturn = true;
+		if (Object.keys(urlPrefOverrides).length > 0) {
+			preferences.update(urlPrefOverrides);
+		}
+	}
 
 	let competitions: EnrichedCompetition[] = $state([]);
 	let startDate = $state(toYMD(today));
@@ -55,13 +92,26 @@
 		urlState.partial !== null ? urlState.partial === '1' : preferences.current.allowPartialDefault
 	);
 	let showPreferences = $state(false);
+	let showSavedTrips = $state(false);
+	let drawerCompId = $state<string | null>(null);
+	let returnFlightsLoadingCompId = $state<string | null>(null);
 	let showLocationPopover = $state(false);
 	let locationPopoverEl = $state<HTMLDivElement | undefined>(undefined);
 	let viewMode = $state<'list' | 'map'>(urlState.view === 'map' ? 'map' : 'list');
 	let sortBy = $state<'cost' | 'distance' | 'date' | 'name'>(urlState.sort ?? 'date');
+	let eventMatchMode = $derived<EventMatchMode>(preferences.current.eventMatchMode);
 	let selectedEvents = urlState.events
 		? new SvelteSet(urlState.events.split(',').filter(Boolean))
 		: new SvelteSet(preferences.current.defaultEvents);
+	let customActiveEventsByComp = new SvelteMap<string, string[]>();
+	let leaveEarlyByComp = new SvelteMap<string, string | null>();
+	let dirtyComps = new SvelteSet<string>();
+	// Tracks last searched per-comp schedule config so toggling back clears dirtyComps.
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive baseline snapshot
+	const lastSearchedSchedule = new Map<
+		string,
+		{ activeEventsKey: string; leaveEarlyLocal: string | null }
+	>();
 	let flights = new SvelteMap<string, CompFlightData>();
 	let flightDayProgress = new SvelteMap<string, { daysCompleted: number; totalDays: number }>();
 	let flightsLoading = $state(false);
@@ -78,6 +128,7 @@
 	// Sync state to URL params
 	$effect(() => {
 		if (typeof window === 'undefined' || !hasSearched) return;
+		const prefs = preferences.current;
 		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- computed inside effect, not reactive state
 		const p = new URLSearchParams();
 		if (startDate) p.set('start', startDate);
@@ -85,8 +136,12 @@
 		if (sortBy !== 'date') p.set('sort', sortBy);
 		if (viewMode !== 'list') p.set('view', viewMode);
 		if (selectedEvents.size > 0) p.set('events', [...selectedEvents].join(','));
+		if (eventMatchMode !== 'any') p.set('eventMatch', eventMatchMode);
 		if (showClosed) p.set('closed', '1');
 		if (allowPartial) p.set('partial', '1');
+		if (prefs.maxPrice !== null && prefs.maxPrice > 0) p.set('maxPrice', String(prefs.maxPrice));
+		if (prefs.maxStops === 0 || prefs.maxStops === 1) p.set('maxStops', String(prefs.maxStops));
+		if (prefs.allowSameDayReturn) p.set('sameDay', '1');
 		const qs = p.toString();
 		const newUrl = qs ? `?${qs}` : window.location.pathname;
 		history.replaceState(null, '', newUrl);
@@ -98,6 +153,87 @@
 		} else {
 			selectedEvents.add(eventId);
 		}
+	}
+
+	function getDefaultActiveEvents(comp: EnrichedCompetition): string[] {
+		if (selectedEvents.size > 0) {
+			const matched = [...selectedEvents].filter((e) => comp.event_ids.includes(e));
+			return matched.length > 0 ? matched : [...comp.event_ids];
+		}
+		return [...comp.event_ids];
+	}
+
+	const activeEventsByComp = $derived.by(() => {
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- computed fresh each derivation
+		const map = new Map<string, string[]>();
+		for (const c of competitions) {
+			map.set(c.id, customActiveEventsByComp.get(c.id) ?? getDefaultActiveEvents(c));
+		}
+		return map;
+	});
+
+	const excludedEventsByComp = $derived.by(() => {
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- computed fresh each derivation
+		const map = new Map<string, string[]>();
+		for (const c of competitions) {
+			const activeSet = new Set(activeEventsByComp.get(c.id) ?? []);
+			map.set(
+				c.id,
+				c.event_ids.filter((e) => !activeSet.has(e))
+			);
+		}
+		return map;
+	});
+
+	function syncDirtyComp(compId: string) {
+		const comp = competitions.find((c) => c.id === compId);
+		if (!comp) return;
+		const defaultActive = getDefaultActiveEvents(comp);
+		const baseline = lastSearchedSchedule.get(compId) ?? {
+			activeEventsKey: [...defaultActive].sort().join(','),
+			leaveEarlyLocal: null
+		};
+		const currentActiveKey = [...(activeEventsByComp.get(compId) ?? [])].sort().join(',');
+		const currentLeaveEarly = leaveEarlyByComp.get(compId) ?? null;
+		if (
+			baseline.activeEventsKey === currentActiveKey &&
+			baseline.leaveEarlyLocal === currentLeaveEarly
+		) {
+			dirtyComps.delete(compId);
+		} else {
+			dirtyComps.add(compId);
+		}
+	}
+
+	function toggleCompEvent(compId: string, eventId: string) {
+		const comp = competitions.find((c) => c.id === compId);
+		if (!comp) return;
+		const defaultEvents = getDefaultActiveEvents(comp);
+		const current = customActiveEventsByComp.get(compId) ?? defaultEvents;
+		let next: string[];
+		if (current.includes(eventId)) {
+			if (current.length <= 1) return;
+			next = current.filter((e) => e !== eventId);
+		} else {
+			next = [...current, eventId];
+		}
+		const nextKey = [...next].sort().join(',');
+		const defaultKey = [...defaultEvents].sort().join(',');
+		if (nextKey === defaultKey) {
+			customActiveEventsByComp.delete(compId);
+		} else {
+			customActiveEventsByComp.set(compId, next);
+		}
+		syncDirtyComp(compId);
+	}
+
+	function setCompLeaveEarly(compId: string, val: string | null) {
+		if (val === null) {
+			leaveEarlyByComp.delete(compId);
+		} else {
+			leaveEarlyByComp.set(compId, val);
+		}
+		syncDirtyComp(compId);
 	}
 
 	// Auto-search if URL has start param (shared link)
@@ -172,6 +308,81 @@
 	const DRIVE_COST_PER_MILE = 0.2;
 	const KM_PER_MILE = 1.60934;
 
+	type FilteredFlightSelection = ReturnType<typeof selectFilteredFlight>;
+
+	const filteredFlights = $derived.by(() => {
+		const prefs = preferences.current;
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- computed fresh each derivation
+		const map = new Map<string, FilteredFlightSelection>();
+		for (const comp of competitions) {
+			const flightData = flights.get(comp.id);
+			if (!flightData) continue;
+			map.set(
+				comp.id,
+				selectFilteredFlight(flightData, comp, {
+					maxPrice: prefs.maxPrice,
+					maxStops: prefs.maxStops,
+					activeEvents: activeEventsByComp.get(comp.id),
+					arrivalBufferMinutes: prefs.arrivalBufferMinutes,
+					primaryHome: prefs.homeAirport
+				})
+			);
+		}
+		return map;
+	});
+
+	const conflictsByComp = $derived.by(() => {
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- computed fresh each derivation
+		const map = new Map<string, boolean>();
+		for (const [compId, selection] of filteredFlights) {
+			map.set(compId, selection.isLate);
+		}
+		return map;
+	});
+
+	const missedEventsByComp = $derived.by(() => {
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- computed fresh each derivation
+		const map = new Map<string, string[]>();
+		for (const [compId, selection] of filteredFlights) {
+			map.set(compId, selection.missedEvents);
+		}
+		return map;
+	});
+
+	const flightsForMap = $derived.by(() => {
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- computed fresh each derivation
+		const map = new Map<string, CompFlightData>();
+		for (const [compId, data] of flights) {
+			const filtered = filteredFlights.get(compId);
+			map.set(
+				compId,
+				filtered
+					? {
+							...data,
+							primary: filtered.primary,
+							cheaperAlt: filtered.cheaperAlt,
+							cheaperFromAlt: filtered.cheaperFromAlt
+						}
+					: data
+			);
+		}
+		return map;
+	});
+
+	const bookmarkedIds = $derived(new Set(bookmarks.all.map((b) => b.id)));
+
+	function handleToggleBookmark(comp: EnrichedCompetition) {
+		const prefs = preferences.current;
+		const filtered = filteredFlights.get(comp.id);
+		const raw = flights.get(comp.id);
+		const primary = filtered ? filtered.primary : (raw?.primary ?? null);
+		bookmarks.toggle(comp, {
+			price: primary?.flight.price ?? null,
+			currency: primary ? primary.flight.currency || raw?.currency || prefs.currency : null,
+			route: primary ? `${primary.flight.origin} → ${primary.flight.destination}` : null
+		});
+	}
+
 	/** Estimate travel cost for sorting: drive=$0.20/mi, flight=price, unknown=Infinity */
 	function getTravelCost(comp: EnrichedCompetition): number {
 		const dist = distances.get(comp.id);
@@ -181,11 +392,7 @@
 			const miles = preferences.current.unit === 'km' ? dist / KM_PER_MILE : dist;
 			return miles * DRIVE_COST_PER_MILE;
 		}
-		const flightData = flights.get(comp.id);
-		if (flightData?.primary?.flight) {
-			return flightData.primary.flight.price;
-		}
-		return Infinity;
+		return filteredFlights.get(comp.id)?.primary?.flight.price ?? Infinity;
 	}
 
 	// Fetch flights for non-driveable competitions
@@ -207,7 +414,7 @@
 		const searchPool = locationFilteredCompetitions;
 		if (searchPool.length === 0) return '';
 		const additionalIatas = prefs.additionalHomeAirports.map((a) => a.iata).join(',');
-		return `${searchGeneration}:${searchPool.map((c) => c.id).join(',')}:${prefs.homeAirport}:${additionalIatas}:${prefs.maxDaysBeforeComp}:${prefs.skipClosedFlights}`;
+		return `${searchGeneration}:${searchPool.map((c) => c.id).join(',')}:${prefs.homeAirport}:${additionalIatas}:${prefs.maxDaysBeforeComp}:${prefs.skipClosedFlights}:${prefs.currency}:${prefs.allowSameDayReturn}:${prefs.arrivalBufferMinutes}:${prefs.departureBufferMinutes}`;
 	});
 
 	// Trigger flight fetching when flightSearchKey changes.
@@ -222,6 +429,14 @@
 			const homeAirport = prefs.homeAirport;
 			if (!homeAirport) return;
 			const searchPool = locationFilteredCompetitions;
+
+			for (const c of searchPool) {
+				lastSearchedSchedule.set(c.id, {
+					activeEventsKey: [...(activeEventsByComp.get(c.id) ?? [])].sort().join(','),
+					leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
+				});
+				dirtyComps.delete(c.id);
+			}
 
 			// Snapshot current cost-sort order before loading begins
 			if (sortBy === 'cost') {
@@ -260,7 +475,18 @@
 					next.push({ id: ++routeEventCounter, event });
 					routeEvents = next;
 				},
-				controller.signal
+				controller.signal,
+				{
+					currency: prefs.currency,
+					maxStops: prefs.maxStops,
+					allowSameDayReturn: prefs.allowSameDayReturn,
+					arrivalBufferMinutes: prefs.arrivalBufferMinutes,
+					departureBufferMinutes: prefs.departureBufferMinutes,
+					getCompOptions: (c) => ({
+						activeEvents: activeEventsByComp.get(c.id),
+						leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
+					})
+				}
 			).then(() => {
 				if (gen === flightGeneration) {
 					flightsLoading = false;
@@ -295,6 +521,7 @@
 
 	// Filter + sort
 	const filteredCompetitions = $derived.by(() => {
+		const prefs = preferences.current;
 		let result: typeof competitions = locationFilteredCompetitions;
 
 		if (!showClosed) {
@@ -309,15 +536,38 @@
 		}
 
 		if (selectedEvents.size > 0) {
-			result = result.filter((c) => c.event_ids.some((e) => selectedEvents.has(e)));
+			if (eventMatchMode === 'all') {
+				const required = [...selectedEvents];
+				result = result.filter(
+					(c) => c.event_ids.length > 0 && required.every((e) => c.event_ids.includes(e))
+				);
+			} else {
+				result = result.filter((c) => c.event_ids.some((e) => selectedEvents.has(e)));
+			}
 		}
 
-		// Filter out flights with schedule conflicts unless partial attendance is allowed
+		// Filter out non-driveable comps whose scraped flights were all eliminated by price/stops filters
+		const hasFlightFilter =
+			(prefs.maxPrice !== null && prefs.maxPrice > 0) ||
+			prefs.maxStops === 0 ||
+			prefs.maxStops === 1;
+		if (hasFlightFilter) {
+			result = result.filter((c) => {
+				const dist = distances.get(c.id);
+				const isDriveable = dist !== undefined && dist <= prefs.driveableRadius;
+				if (isDriveable) return true;
+				const rawFlight = flights.get(c.id);
+				if (!rawFlight || rawFlight.primary === null) return true;
+				return filteredFlights.get(c.id)?.primary !== null;
+			});
+		}
+
+		// Filter out flights with schedule conflicts unless partial/custom schedule is allowed
 		if (!allowPartial) {
 			result = result.filter((c) => {
-				const primary = flights.get(c.id)?.primary;
-				if (!primary) return true;
-				return !isFlightLate(primary.flight, c, primary.daysBefore);
+				const selection = filteredFlights.get(c.id);
+				if (!selection?.primary) return true;
+				return !selection.isLate;
 			});
 		}
 
@@ -371,6 +621,11 @@
 		}
 		if (!showClosed && closedCount > 0) causes.push(`${closedCount} full/closed`);
 		if (selectedEvents.size > 0) causes.push('event filter active');
+		const hasFlightFilter =
+			(prefs.maxPrice !== null && prefs.maxPrice > 0) ||
+			prefs.maxStops === 0 ||
+			prefs.maxStops === 1;
+		if (hasFlightFilter && flights.size > 0) causes.push('flight filters active');
 		if (!allowPartial && flights.size > 0) causes.push('late arrivals hidden');
 		const n = competitions.length;
 		return `All ${n} competition${n === 1 ? '' : 's'} found for these dates ${n === 1 ? 'is' : 'are'} hidden by your filters${causes.length ? ` (${causes.join(' · ')})` : ''}. Adjust the filters above to see them.`;
@@ -390,13 +645,28 @@
 				`${prefs.allowedCountries.length} COUNTR${prefs.allowedCountries.length === 1 ? 'Y' : 'IES'}`
 			);
 		}
+		if (prefs.maxPrice !== null && prefs.maxPrice > 0) {
+			segments.push(`≤ ${formatMoney(prefs.maxPrice, prefs.currency)}`);
+		}
+		if (prefs.maxStops === 0) {
+			segments.push('NONSTOP');
+		} else if (prefs.maxStops === 1) {
+			segments.push('≤ 1 STOP');
+		}
+		if (prefs.allowSameDayReturn) {
+			segments.push('SAME-DAY');
+		}
 		return segments.length === 0 ? 'ALL DESTINATIONS' : segments.join(' · ');
 	});
 
 	const locationFiltersActive = $derived(
 		preferences.current.allowedCountries.length > 0 ||
 			(preferences.current.maxDistanceKm < MAX_DISTANCE_KM &&
-				preferences.current.homeLatitude !== null)
+				preferences.current.homeLatitude !== null) ||
+			(preferences.current.maxPrice !== null && preferences.current.maxPrice > 0) ||
+			preferences.current.maxStops === 0 ||
+			preferences.current.maxStops === 1 ||
+			preferences.current.allowSameDayReturn
 	);
 
 	// Close the travel-filters popover on outside click or Escape.
@@ -471,6 +741,12 @@
 		flights.clear();
 		flightDayProgress.clear();
 		routeEvents = [];
+		customActiveEventsByComp.clear();
+		leaveEarlyByComp.clear();
+		dirtyComps.clear();
+		lastSearchedSchedule.clear();
+		drawerCompId = null;
+		returnFlightsLoadingCompId = null;
 		// Invalidate any in-flight WCIF retry from the previous search so its late
 		// onUpdate callbacks can't clobber the new competitions array.
 		retryGeneration++;
@@ -538,21 +814,58 @@
 		setRefreshStatus(compId, 'flights');
 		try {
 			const comp = competitions.find((c) => c.id === compId);
-			if (comp && preferences.current.homeAirport) {
+			const prefs = preferences.current;
+			if (comp && prefs.homeAirport) {
 				const dist = distances.get(compId);
-				const isDriveable = dist !== undefined && dist <= preferences.current.driveableRadius;
+				const isDriveable = dist !== undefined && dist <= prefs.driveableRadius;
 				if (!isDriveable) {
 					const homeAirports = [
-						preferences.current.homeAirport,
-						...preferences.current.additionalHomeAirports.map((a) => a.iata)
+						prefs.homeAirport,
+						...prefs.additionalHomeAirports.map((a) => a.iata)
 					];
+					const activeEvents = activeEventsByComp.get(compId);
+					const leaveEarlyLocal = leaveEarlyByComp.get(compId) ?? null;
 					const result = await searchFlightsForComp(
 						comp,
 						homeAirports,
-						preferences.current.maxDaysBeforeComp,
-						true
+						prefs.maxDaysBeforeComp,
+						true,
+						undefined,
+						undefined,
+						undefined,
+						{
+							currency: prefs.currency,
+							maxStops: prefs.maxStops,
+							activeEvents,
+							leaveEarlyLocal,
+							allowSameDayReturn: prefs.allowSameDayReturn,
+							arrivalBufferMinutes: prefs.arrivalBufferMinutes,
+							departureBufferMinutes: prefs.departureBufferMinutes
+						}
 					);
 					flights.set(compId, result);
+					lastSearchedSchedule.set(compId, {
+						activeEventsKey: [...(activeEvents ?? [])].sort().join(','),
+						leaveEarlyLocal
+					});
+					dirtyComps.delete(compId);
+					if (bookmarks.has(compId)) {
+						const selected = selectFilteredFlight(result, comp, {
+							maxPrice: prefs.maxPrice,
+							maxStops: prefs.maxStops,
+							activeEvents,
+							arrivalBufferMinutes: prefs.arrivalBufferMinutes,
+							primaryHome: prefs.homeAirport
+						});
+						const primary = selected.primary ?? result.primary;
+						if (primary) {
+							bookmarks.updateFlightSnapshot(compId, {
+								price: primary.flight.price,
+								currency: primary.flight.currency || result.currency || prefs.currency,
+								route: `${primary.flight.origin} → ${primary.flight.destination}`
+							});
+						}
+					}
 				}
 			}
 		} catch {
@@ -569,6 +882,146 @@
 		setTimeout(() => setRefreshStatus(compId, null), 2500);
 	}
 
+	async function regenerateCompFlights(compId: string) {
+		const comp = competitions.find((c) => c.id === compId);
+		const prefs = preferences.current;
+		if (!comp || !prefs.homeAirport) return;
+
+		const dist = distances.get(compId);
+		const isDriveable = dist !== undefined && dist <= prefs.driveableRadius;
+		if (isDriveable) {
+			dirtyComps.delete(compId);
+			return;
+		}
+
+		const homeAirports = [prefs.homeAirport, ...prefs.additionalHomeAirports.map((a) => a.iata)];
+		const activeEvents = activeEventsByComp.get(compId);
+		const leaveEarlyLocal = leaveEarlyByComp.get(compId) ?? null;
+
+		setRefreshStatus(compId, 'flights');
+		try {
+			const result = await searchFlightsForComp(
+				comp,
+				homeAirports,
+				prefs.maxDaysBeforeComp,
+				false,
+				undefined,
+				undefined,
+				undefined,
+				{
+					currency: prefs.currency,
+					maxStops: prefs.maxStops,
+					activeEvents,
+					leaveEarlyLocal,
+					allowSameDayReturn: prefs.allowSameDayReturn,
+					arrivalBufferMinutes: prefs.arrivalBufferMinutes,
+					departureBufferMinutes: prefs.departureBufferMinutes
+				}
+			);
+			flights.set(compId, result);
+			lastSearchedSchedule.set(compId, {
+				activeEventsKey: [...(activeEvents ?? [])].sort().join(','),
+				leaveEarlyLocal
+			});
+			dirtyComps.delete(compId);
+
+			if (bookmarks.has(compId)) {
+				const selected = selectFilteredFlight(result, comp, {
+					maxPrice: prefs.maxPrice,
+					maxStops: prefs.maxStops,
+					activeEvents,
+					arrivalBufferMinutes: prefs.arrivalBufferMinutes,
+					primaryHome: prefs.homeAirport
+				});
+				const primary = selected.primary ?? result.primary;
+				if (primary) {
+					bookmarks.updateFlightSnapshot(compId, {
+						price: primary.flight.price,
+						currency: primary.flight.currency || result.currency || prefs.currency,
+						route: `${primary.flight.origin} → ${primary.flight.destination}`
+					});
+				}
+			}
+			setRefreshStatus(compId, 'done');
+		} catch {
+			setRefreshStatus(compId, 'error');
+		}
+		setTimeout(() => setRefreshStatus(compId, null), 2500);
+	}
+
+	async function fetchCompReturnFlights(compId: string, returnDate: string) {
+		const comp = competitions.find((c) => c.id === compId);
+		const prefs = preferences.current;
+		if (!comp || !returnDate) return;
+
+		const filtered = filteredFlights.get(compId)?.primary;
+		const existing = flights.get(compId);
+		const primary = filtered ?? existing?.primary ?? null;
+
+		const destIata =
+			primary?.flight.destination ??
+			existing?.nearestAirportIata ??
+			findNearestAirports(comp.latitude_degrees, comp.longitude_degrees, 1)[0]?.airport.iata ??
+			null;
+		const homeIata = primary?.flight.origin ?? prefs.homeAirport ?? null;
+		if (!destIata || !homeIata) return;
+
+		returnFlightsLoadingCompId = compId;
+		try {
+			const result = await fetchReturnFlights(
+				destIata,
+				homeIata,
+				returnDate,
+				prefs.currency,
+				prefs.maxStops
+			);
+			const base: CompFlightData = existing ?? {
+				primary: null,
+				cheaperAlt: null,
+				cheaperFromAlt: null,
+				fallbackUrl: result.fallbackUrl
+			};
+			flights.set(compId, {
+				...base,
+				fallbackUrl: base.fallbackUrl ?? result.fallbackUrl,
+				returnItineraries: result.flights,
+				returnDateUsed: returnDate
+			});
+		} finally {
+			if (returnFlightsLoadingCompId === compId) {
+				returnFlightsLoadingCompId = null;
+			}
+		}
+	}
+
+	async function handleInspectSavedTrip(item: BookmarkedComp) {
+		showSavedTrips = false;
+		if (competitions.some((c) => c.id === item.id)) {
+			drawerCompId = item.id;
+			return;
+		}
+		if (item.start_date && item.end_date) {
+			await searchCompetitions(item.start_date, item.end_date);
+			if (competitions.some((c) => c.id === item.id)) {
+				drawerCompId = item.id;
+				return;
+			}
+		}
+		if (typeof window !== 'undefined' && item.url?.startsWith('https://')) {
+			window.open(item.url, '_blank', 'noopener,noreferrer');
+		}
+	}
+
+	const drawerComp = $derived(
+		drawerCompId ? (competitions.find((c) => c.id === drawerCompId) ?? null) : null
+	);
+	const drawerDist = $derived(drawerComp ? (distances.get(drawerComp.id) ?? null) : null);
+	const drawerIsDriveable = $derived(
+		drawerDist !== null && drawerDist <= preferences.current.driveableRadius
+	);
+	const drawerFlightData = $derived(drawerComp ? (flights.get(drawerComp.id) ?? null) : null);
+	const drawerFiltered = $derived(drawerComp ? (filteredFlights.get(drawerComp.id) ?? null) : null);
+
 	function goHome() {
 		flightAbortController?.abort();
 		flightAbortController = null;
@@ -580,6 +1033,12 @@
 		flights.clear();
 		flightDayProgress.clear();
 		routeEvents = [];
+		customActiveEventsByComp.clear();
+		leaveEarlyByComp.clear();
+		dirtyComps.clear();
+		lastSearchedSchedule.clear();
+		drawerCompId = null;
+		returnFlightsLoadingCompId = null;
 		if (typeof window !== 'undefined') {
 			history.replaceState(null, '', window.location.pathname);
 		}
@@ -591,11 +1050,23 @@
 </script>
 
 {#if !hasSearched}
-	<SearchHero
-		{error}
-		onSearch={searchCompetitions}
-		onOpenSettings={() => (showPreferences = true)}
-	/>
+	<div class="relative">
+		{#if bookmarks.count > 0}
+			<button
+				type="button"
+				onclick={() => (showSavedTrips = true)}
+				class="fixed top-4 right-4 z-40 flex cursor-pointer items-center gap-1.5 rounded-lg border border-airline-slate/40 bg-airline-midnight/80 px-3 py-1.5 font-mono text-[10px] tracking-widest text-airline-slate-light uppercase backdrop-blur transition-colors hover:border-airline-amber/50 hover:text-airline-amber"
+			>
+				<span class="text-airline-amber" aria-hidden="true">★</span>
+				SAVED ({bookmarks.count})
+			</button>
+		{/if}
+		<SearchHero
+			{error}
+			onSearch={searchCompetitions}
+			onOpenSettings={() => (showPreferences = true)}
+		/>
+	</div>
 {:else if loading && competitions.length === 0}
 	<LoadingScreen />
 {:else}
@@ -615,12 +1086,23 @@
 						</p>
 					</div>
 				</button>
-				<button
-					onclick={() => (showPreferences = true)}
-					class="flex cursor-pointer items-center gap-2 rounded-lg border border-airline-slate/40 px-3 py-2 font-mono text-[10px] tracking-widest text-airline-slate-light uppercase transition-colors hover:border-airline-amber/50 hover:text-airline-amber"
-				>
-					⚙ SETTINGS
-				</button>
+				<div class="flex items-center gap-2">
+					<button
+						type="button"
+						onclick={() => (showSavedTrips = true)}
+						class="flex cursor-pointer items-center gap-1.5 rounded-lg border border-airline-slate/40 px-3 py-2 font-mono text-[10px] tracking-widest text-airline-slate-light uppercase transition-colors hover:border-airline-amber/50 hover:text-airline-amber"
+					>
+						<span class="text-airline-amber" aria-hidden="true">★</span>
+						SAVED ({bookmarks.count})
+					</button>
+					<button
+						type="button"
+						onclick={() => (showPreferences = true)}
+						class="flex cursor-pointer items-center gap-2 rounded-lg border border-airline-slate/40 px-3 py-2 font-mono text-[10px] tracking-widest text-airline-slate-light uppercase transition-colors hover:border-airline-amber/50 hover:text-airline-amber"
+					>
+						⚙ SETTINGS
+					</button>
+				</div>
 			</div>
 		</div>
 	</header>
@@ -633,7 +1115,15 @@
 			<DateRangePicker {startDate} {endDate} onSearch={searchCompetitions} {loading} />
 
 			<!-- Event filter chips -->
-			<EventFilter {selectedEvents} onToggle={toggleEvent} />
+			<EventFilter
+				{selectedEvents}
+				onToggle={toggleEvent}
+				matchMode={eventMatchMode}
+				onMatchModeChange={(m) => {
+					eventMatchMode = m;
+					preferences.update({ eventMatchMode: m });
+				}}
+			/>
 
 			<!-- Filter toggle bar -->
 			<div class="flex flex-wrap items-center justify-between gap-y-2">
@@ -679,7 +1169,7 @@
 							<div
 								role="dialog"
 								aria-label="Travel filters"
-								class="absolute top-full right-0 z-40 mt-2 w-[min(22rem,calc(100vw-2rem))] space-y-4 rounded-xl border border-airline-slate/50 bg-airline-navy p-4 shadow-2xl shadow-black/50"
+								class="absolute top-full right-0 z-40 mt-2 max-h-[80vh] w-[min(24rem,calc(100vw-2rem))] space-y-4 overflow-y-auto rounded-xl border border-airline-slate/50 bg-airline-navy p-4 shadow-2xl shadow-black/50"
 							>
 								<DistanceLimitSlider
 									value={preferences.current.maxDistanceKm}
@@ -687,10 +1177,21 @@
 									homeAirportSet={preferences.current.homeAirport !== null}
 									onChange={(km) => preferences.update({ maxDistanceKm: km })}
 								/>
-								<CountryFilter
-									selected={preferences.current.allowedCountries}
-									onChange={(next) => preferences.update({ allowedCountries: next })}
-								/>
+								<div class="border-t border-airline-slate/30 pt-3">
+									<FlightFilters
+										maxPrice={preferences.current.maxPrice}
+										maxStops={preferences.current.maxStops}
+										allowSameDayReturn={preferences.current.allowSameDayReturn}
+										currency={preferences.current.currency}
+										onChange={(partial) => preferences.update(partial)}
+									/>
+								</div>
+								<div class="border-t border-airline-slate/30 pt-3">
+									<CountryFilter
+										selected={preferences.current.allowedCountries}
+										onChange={(next) => preferences.update({ allowedCountries: next })}
+									/>
+								</div>
 							</div>
 						{/if}
 					</div>
@@ -707,7 +1208,7 @@
 						<span
 							class="font-mono text-[10px] tracking-widest text-airline-slate-light uppercase transition-colors group-hover:text-white"
 						>
-							ALLOW PARTIAL
+							PARTIAL / CUSTOM SCHEDULE
 						</span>
 					</label>
 				</div>
@@ -727,7 +1228,7 @@
 					total={nonDriveableCount}
 					subtitle={flightModeSubtitle}
 				/>
-				<FlightSearchFeed events={routeEvents} />
+				<FlightSearchFeed events={routeEvents} currency={preferences.current.currency} />
 				<p class="sr-only" role="status">{fareAnnouncement}</p>
 			{/if}
 
@@ -777,12 +1278,16 @@
 			<MapView
 				competitions={filteredCompetitions}
 				{distances}
-				{flights}
+				flights={flightsForMap}
 				driveableRadius={preferences.current.driveableRadius}
 				unit={preferences.current.unit}
 				homeLatitude={preferences.current.homeLatitude}
 				homeLongitude={preferences.current.homeLongitude}
 				additionalHomeAirports={preferences.current.additionalHomeAirports}
+				onInspect={(id) => (drawerCompId = id)}
+				{bookmarkedIds}
+				onToggleBookmark={handleToggleBookmark}
+				currency={preferences.current.currency}
 			/>
 		{:else}
 			<CompetitionList
@@ -793,6 +1298,7 @@
 				onRetry={handleRetry}
 				{distances}
 				{flights}
+				{filteredFlights}
 				{flightsLoading}
 				{flightDayProgress}
 				{dataFetchedAt}
@@ -800,12 +1306,68 @@
 				{refreshStatuses}
 				driveableRadius={preferences.current.driveableRadius}
 				unit={preferences.current.unit}
+				currency={preferences.current.currency}
+				{activeEventsByComp}
+				{excludedEventsByComp}
+				{leaveEarlyByComp}
+				{dirtyComps}
+				{missedEventsByComp}
+				{conflictsByComp}
+				{bookmarkedIds}
+				onToggleBookmark={handleToggleBookmark}
+				onToggleEvent={toggleCompEvent}
+				onRegenerateFlights={regenerateCompFlights}
+				onOpenDrawer={(id) => (drawerCompId = id)}
 			/>
 		{/if}
 	</main>
 {/if}
 
 <PreferencesModal open={showPreferences} onClose={() => (showPreferences = false)} />
+
+<SavedTripsModal
+	open={showSavedTrips}
+	onClose={() => (showSavedTrips = false)}
+	items={bookmarks.all}
+	onRemove={(id) => bookmarks.remove(id)}
+	onUpdateNote={(id, note) => bookmarks.updateNote(id, note)}
+	onClear={() => bookmarks.clear()}
+	onInspect={handleInspectSavedTrip}
+/>
+
+<CompetitionDrawer
+	open={drawerComp !== null}
+	competition={drawerComp}
+	onClose={() => (drawerCompId = null)}
+	distance={drawerDist}
+	isDriveable={drawerIsDriveable}
+	unit={preferences.current.unit}
+	flightData={drawerFlightData}
+	primaryFlight={drawerFiltered ? drawerFiltered.primary : (drawerFlightData?.primary ?? null)}
+	cheaperAltFlight={drawerFiltered
+		? drawerFiltered.cheaperAlt
+		: (drawerFlightData?.cheaperAlt ?? null)}
+	cheaperFromAltFlight={drawerFiltered
+		? drawerFiltered.cheaperFromAlt
+		: (drawerFlightData?.cheaperFromAlt ?? null)}
+	hasConflict={drawerComp ? (conflictsByComp.get(drawerComp.id) ?? false) : false}
+	missedEvents={drawerComp ? (missedEventsByComp.get(drawerComp.id) ?? []) : []}
+	activeEvents={drawerComp ? (activeEventsByComp.get(drawerComp.id) ?? []) : []}
+	leaveEarlyLocal={drawerComp ? (leaveEarlyByComp.get(drawerComp.id) ?? null) : null}
+	dirtySchedule={drawerComp ? dirtyComps.has(drawerComp.id) : false}
+	arrivalBufferMinutes={preferences.current.arrivalBufferMinutes}
+	departureBufferMinutes={preferences.current.departureBufferMinutes}
+	currency={preferences.current.currency}
+	isBookmarked={drawerComp ? bookmarkedIds.has(drawerComp.id) : false}
+	onToggleBookmark={drawerComp ? () => handleToggleBookmark(drawerComp) : undefined}
+	onToggleEvent={toggleCompEvent}
+	onLeaveEarlyChange={setCompLeaveEarly}
+	onRegenerateFlights={regenerateCompFlights}
+	onFetchReturnFlights={fetchCompReturnFlights}
+	returnFlightsLoading={drawerComp !== null && returnFlightsLoadingCompId === drawerComp.id}
+	onRefresh={refreshCompetition}
+	refreshStatus={drawerComp ? (refreshStatuses.get(drawerComp.id) ?? null) : null}
+/>
 
 <style>
 	.toggle-track {

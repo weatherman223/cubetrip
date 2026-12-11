@@ -1,7 +1,14 @@
 <script lang="ts">
 	import type { RouteEvent } from '$lib/utils/flight-search';
+	import { formatMoney } from '$lib/utils/currency';
 
-	let { events }: { events: Array<{ id: number; event: RouteEvent }> } = $props();
+	let {
+		events,
+		currency = 'USD'
+	}: {
+		events: Array<{ id: number; event: RouteEvent }>;
+		currency?: string;
+	} = $props();
 
 	const MAX_VISIBLE = 6;
 	// Newest at the top — events are appended in chronological order, so reverse
@@ -41,7 +48,7 @@
 					>
 					<span class="ml-auto text-[9px] tabular-nums">
 						{#if event.kind === 'hit'}
-							<span class="text-airline-amber">${event.price}</span>
+							<span class="text-airline-amber">{formatMoney(event.price ?? 0, currency)}</span>
 						{:else if event.kind === 'empty'}
 							<span class="text-slate-600">empty</span>
 						{:else if event.kind === 'error'}

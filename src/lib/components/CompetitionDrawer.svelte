@@ -260,10 +260,10 @@
 	});
 
 	const targetReturnDate = $derived.by(() => {
-		if (flightData?.returnDateUsed) return flightData.returnDateUsed;
 		if (leaveEarlyLocal && /^\d{4}-\d{2}-\d{2}/.test(leaveEarlyLocal)) {
 			return leaveEarlyLocal.slice(0, 10);
 		}
+		if (flightData?.returnDateUsed) return flightData.returnDateUsed;
 		if (competition) return shiftYmd(competition.end_date, 1);
 		return '';
 	});

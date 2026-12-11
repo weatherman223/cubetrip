@@ -22,14 +22,14 @@ Pick a date → see open competitions → see flight costs or driving distance.
 - src/lib/utils/ — Haversine distance, date helpers, airport lookup
 - src/lib/stores/ — Svelte stores for user preferences (localStorage-backed)
 - src/lib/components/ — Reusable UI components
-- src/lib/data/airports.json — Static airport dataset (~500 airports)
+- src/lib/data/airports.json — Static airport dataset (4,008 commercial airports)
 
 ## Key Design Decisions
 
 - ALL external API calls happen server-side only (SvelteKit +server.ts routes)
 - Cache-first architecture: always check SQLite cache before any external request
 - Flight scraping uses Protobuf URL construction (not Playwright/headless browser)
-- Request queue with rate limiting: max 3 concurrent Google requests, 1s minimum spacing, exponential backoff capped at 30s
+- Request queue with rate limiting: max 10 concurrent Google requests, 150ms minimum spacing, max depth 100, exponential backoff capped at 30s
 - FlightProvider interface allows swapping scraping implementation without frontend changes
 - Graceful degradation: if scraping fails, show "Check on Google Flights" link
 

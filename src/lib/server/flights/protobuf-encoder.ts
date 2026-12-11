@@ -61,27 +61,27 @@ root.add(Info);
  * @param destination — Destination IATA code (e.g., "LAX")
  * @param departDate — Departure date YYYY-MM-DD
  * @param returnDate — Return date YYYY-MM-DD (omit for one-way)
+ * @param options — Optional filters (e.g., maxStops applied to each leg)
  */
 export function encodeFlightSearch(
 	origin: string,
 	destination: string,
 	departDate: string,
-	returnDate?: string
+	returnDate?: string,
+	options?: { maxStops?: number }
 ): string {
-	const flightLegs = [
-		{
-			date: departDate,
-			fromAirport: { airport: origin },
-			toAirport: { airport: destination }
-		}
-	];
+	const maxStops = options?.maxStops;
+	const buildLeg = (from: string, to: string, date: string) => ({
+		date,
+		fromAirport: { airport: from },
+		toAirport: { airport: to },
+		...(maxStops !== undefined ? { maxStops } : {})
+	});
+
+	const flightLegs = [buildLeg(origin, destination, departDate)];
 
 	if (returnDate) {
-		flightLegs.push({
-			date: returnDate,
-			fromAirport: { airport: destination },
-			toAirport: { airport: origin }
-		});
+		flightLegs.push(buildLeg(destination, origin, returnDate));
 	}
 
 	const message = Info.create({
@@ -99,5 +99,5 @@ export function encodeFlightSearch(
  * Build the full Google Flights search URL for a given tfs parameter.
  */
 export function buildFlightsUrl(tfsParam: string, currency = 'USD'): string {
-	return `https://www.google.com/travel/flights/search?tfs=${encodeURIComponent(tfsParam)}&hl=en&curr=${currency}`;
+	return `https://www.google.com/travel/flights/search?tfs=${encodeURIComponent(tfsParam)}&hl=en&curr=${encodeURIComponent(currency)}`;
 }

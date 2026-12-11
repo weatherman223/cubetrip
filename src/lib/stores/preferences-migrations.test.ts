@@ -127,4 +127,122 @@ describe('preferences migrations', () => {
 			expect(r2.maxDistanceKm).toBe(20037);
 		});
 	});
+
+	describe('v3 -> v4: currency, flight filters, eventMatchMode, and travel buffers', () => {
+		it('sets all v4 defaults when migrating from v3 with none of the new fields', () => {
+			const result = migratePrefs({ schemaVersion: 3 });
+			expect(result.schemaVersion).toBe(4);
+			expect(result.currency).toBe('USD');
+			expect(result.maxPrice).toBeNull();
+			expect(result.maxStops).toBeNull();
+			expect(result.eventMatchMode).toBe('any');
+			expect(result.allowSameDayReturn).toBe(false);
+			expect(result.arrivalBufferMinutes).toBe(90);
+			expect(result.departureBufferMinutes).toBe(120);
+		});
+
+		it('validates currency against supported codes and defaults invalid values to USD', () => {
+			for (const code of ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY']) {
+				expect(migratePrefs({ schemaVersion: 3, currency: code }).currency).toBe(code);
+			}
+			for (const bad of ['XYZ', 'usd', 'BTC', '', null, 123]) {
+				expect(migratePrefs({ schemaVersion: 3, currency: bad }).currency).toBe('USD');
+			}
+		});
+
+		it('validates maxPrice as a finite number > 0 or null', () => {
+			expect(migratePrefs({ schemaVersion: 3, maxPrice: 450 }).maxPrice).toBe(450);
+			expect(migratePrefs({ schemaVersion: 3, maxPrice: 0.01 }).maxPrice).toBe(0.01);
+			for (const bad of [0, -50, Number.NaN, Infinity, -Infinity, '300', null, undefined]) {
+				expect(migratePrefs({ schemaVersion: 3, maxPrice: bad }).maxPrice).toBeNull();
+			}
+		});
+
+		it('validates maxStops as 0, 1, or null', () => {
+			expect(migratePrefs({ schemaVersion: 3, maxStops: 0 }).maxStops).toBe(0);
+			expect(migratePrefs({ schemaVersion: 3, maxStops: 1 }).maxStops).toBe(1);
+			for (const bad of [2, -1, 0.5, '0', '1', Number.NaN, null, undefined]) {
+				expect(migratePrefs({ schemaVersion: 3, maxStops: bad }).maxStops).toBeNull();
+			}
+		});
+
+		it('validates eventMatchMode as any or all, defaulting to any', () => {
+			expect(migratePrefs({ schemaVersion: 3, eventMatchMode: 'any' }).eventMatchMode).toBe('any');
+			expect(migratePrefs({ schemaVersion: 3, eventMatchMode: 'all' }).eventMatchMode).toBe('all');
+			for (const bad of ['ALL', 'none', 1, null, undefined]) {
+				expect(migratePrefs({ schemaVersion: 3, eventMatchMode: bad }).eventMatchMode).toBe('any');
+			}
+		});
+
+		it('validates allowSameDayReturn as boolean, defaulting to false', () => {
+			expect(migratePrefs({ schemaVersion: 3, allowSameDayReturn: true }).allowSameDayReturn).toBe(
+				true
+			);
+			expect(migratePrefs({ schemaVersion: 3, allowSameDayReturn: false }).allowSameDayReturn).toBe(
+				false
+			);
+			for (const bad of ['true', 1, null, undefined]) {
+				expect(migratePrefs({ schemaVersion: 3, allowSameDayReturn: bad }).allowSameDayReturn).toBe(
+					false
+				);
+			}
+		});
+
+		it('clamps and rounds arrivalBufferMinutes and departureBufferMinutes to 0..360', () => {
+			const clampedLow = migratePrefs({
+				schemaVersion: 3,
+				arrivalBufferMinutes: -30,
+				departureBufferMinutes: -0.2
+			});
+			expect(clampedLow.arrivalBufferMinutes).toBe(0);
+			expect(Object.is(clampedLow.departureBufferMinutes, -0)).toBe(false);
+			expect(clampedLow.departureBufferMinutes).toBe(0);
+
+			const clampedHigh = migratePrefs({
+				schemaVersion: 3,
+				arrivalBufferMinutes: 500,
+				departureBufferMinutes: 360.9
+			});
+			expect(clampedHigh.arrivalBufferMinutes).toBe(360);
+			expect(clampedHigh.departureBufferMinutes).toBe(360);
+
+			const rounded = migratePrefs({
+				schemaVersion: 3,
+				arrivalBufferMinutes: 45.6,
+				departureBufferMinutes: 105.4
+			});
+			expect(rounded.arrivalBufferMinutes).toBe(46);
+			expect(rounded.departureBufferMinutes).toBe(105);
+
+			const nonFinite = migratePrefs({
+				schemaVersion: 3,
+				arrivalBufferMinutes: Number.NaN,
+				departureBufferMinutes: Infinity
+			});
+			expect(nonFinite.arrivalBufferMinutes).toBe(90);
+			expect(nonFinite.departureBufferMinutes).toBe(120);
+		});
+
+		it('migrates a v0 blob all the way to v4 with all defaults applied', () => {
+			const result = migratePrefs({
+				unit: 'km',
+				homeAirport: 'DEN',
+				homeLatitude: 39.8,
+				homeLongitude: -104.6
+			});
+			expect(result.schemaVersion).toBe(4);
+			expect(result.unit).toBe('km');
+			expect(result.homeAirport).toBe('DEN');
+			expect(result.maxDaysBeforeComp).toBe(3);
+			expect(result.maxDistanceKm).toBe(20037);
+			expect(result.allowedCountries).toEqual([]);
+			expect(result.currency).toBe('USD');
+			expect(result.maxPrice).toBeNull();
+			expect(result.maxStops).toBeNull();
+			expect(result.eventMatchMode).toBe('any');
+			expect(result.allowSameDayReturn).toBe(false);
+			expect(result.arrivalBufferMinutes).toBe(90);
+			expect(result.departureBufferMinutes).toBe(120);
+		});
+	});
 });

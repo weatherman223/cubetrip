@@ -15,7 +15,8 @@ export const EVENT_NAMES: Record<string, string> = {
 	pyram: 'Pyra',
 	clock: 'Clock',
 	skewb: 'Skewb',
-	sq1: 'SQ1'
+	sq1: 'SQ1',
+	fto: 'FTO'
 };
 
 export const ALL_EVENT_IDS = Object.keys(EVENT_NAMES);

@@ -1,6 +1,16 @@
-export const PREFS_SCHEMA_VERSION = 3;
+export const PREFS_SCHEMA_VERSION = 4;
+
+export const SUPPORTED_CURRENCIES = ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY'] as const;
+export type SupportedCurrency = (typeof SUPPORTED_CURRENCIES)[number];
+export type EventMatchMode = 'any' | 'all';
 
 const MAX_DISTANCE_KM = 20037;
+
+function clampBufferMinutes(value: unknown, fallback: number): number {
+	if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+	const clamped = Math.round(Math.min(360, Math.max(0, value)));
+	return clamped === 0 ? 0 : clamped;
+}
 
 type PrefsMigration = (data: Record<string, unknown>) => Record<string, unknown>;
 
@@ -36,6 +46,34 @@ const prefsMigrations: PrefsMigration[] = [
 		if (!Array.isArray(data.allowedCountries)) {
 			data.allowedCountries = [];
 		}
+		return data;
+	},
+	// v3 -> v4: Introduce flight pricing/stop filters, event match mode, and travel buffers.
+	(data) => {
+		if (
+			typeof data.currency !== 'string' ||
+			!(SUPPORTED_CURRENCIES as readonly string[]).includes(data.currency)
+		) {
+			data.currency = 'USD';
+		}
+		if (
+			typeof data.maxPrice !== 'number' ||
+			!Number.isFinite(data.maxPrice) ||
+			data.maxPrice <= 0
+		) {
+			data.maxPrice = null;
+		}
+		if (data.maxStops !== 0 && data.maxStops !== 1) {
+			data.maxStops = null;
+		}
+		if (data.eventMatchMode !== 'any' && data.eventMatchMode !== 'all') {
+			data.eventMatchMode = 'any';
+		}
+		if (typeof data.allowSameDayReturn !== 'boolean') {
+			data.allowSameDayReturn = false;
+		}
+		data.arrivalBufferMinutes = clampBufferMinutes(data.arrivalBufferMinutes, 90);
+		data.departureBufferMinutes = clampBufferMinutes(data.departureBufferMinutes, 120);
 		return data;
 	}
 ];

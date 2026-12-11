@@ -226,11 +226,21 @@ describe('parseFlightResponse', () => {
 		const flights = parseFlightResponse(buildDs1Html());
 		expect(flights).toHaveLength(1);
 		expect(flights[0].price).toBe(263);
+		expect(flights[0].currency).toBe('USD');
 		expect(flights[0].airline).toBe('United Airlines');
 		expect(flights[0].origin).toBe('SLC');
 		expect(flights[0].destination).toBe('ORD');
 		expect(flights[0].departureTime).toBe('2026-08-14T09:30:00');
 		expect(flights[0].arrivalTime).toBe('2026-08-14T13:05:00');
+	});
+
+	it('assigns requested currency to parsed flights', () => {
+		const eurFlights = parseFlightResponse(buildDs1Html(), 'EUR');
+		expect(eurFlights).toHaveLength(1);
+		expect(eurFlights[0].currency).toBe('EUR');
+
+		const jpyFlights = parseFlightResponse(buildDs1Html(), 'JPY');
+		expect(jpyFlights[0].currency).toBe('JPY');
 	});
 
 	it('returns [] (not a throw) when lists are present but contain no flights', () => {

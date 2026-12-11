@@ -100,6 +100,21 @@ export interface WCIFPublicData {
 
 export type RegistrationStatus = 'open' | 'waitlist' | 'on-the-spot' | 'not-open-yet' | 'closed';
 
+export interface EventScheduleRound {
+	activityCode: string;
+	name: string;
+	startTime: string;
+	endTime: string;
+}
+
+export interface EventScheduleWindow {
+	eventId: string;
+	round1StartTime: string;
+	firstStartTime: string;
+	lastEndTime: string;
+	rounds: EventScheduleRound[];
+}
+
 export interface EnrichedWCIF {
 	onTheSpotRegistration: boolean;
 	competitorLimit: number | null;
@@ -113,6 +128,9 @@ export interface EnrichedWCIF {
 	 * arrival times.
 	 */
 	venueTimezone: string | null;
+	baseEntryFee?: number | null;
+	currencyCode?: string | null;
+	eventSchedules?: Record<string, EventScheduleWindow>;
 }
 
 /** WCA competition enriched with WCIF data. wcif is null if WCIF fetch failed. */

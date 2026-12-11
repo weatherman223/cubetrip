@@ -201,4 +201,20 @@ describe('fetchFlightPage', () => {
 		);
 		expect(headers['Accept-Language']).toBe('en-US,en;q=0.9');
 	});
+
+	it('defaults curr=USD and threads custom currency into request URL', async () => {
+		(global.fetch as ReturnType<typeof vi.fn>).mockResolvedValue(
+			mockResponse(200, '<html>ok</html>')
+		);
+
+		const { fetchFlightPage } = await import('./http-client');
+		await fetchFlightPage('test-tfs');
+		await fetchFlightPage('test-tfs', 'JPY');
+
+		const firstUrl = (global.fetch as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
+		const secondUrl = (global.fetch as ReturnType<typeof vi.fn>).mock.calls[1][0] as string;
+
+		expect(firstUrl).toContain('&curr=USD');
+		expect(secondUrl).toContain('&curr=JPY');
+	});
 });

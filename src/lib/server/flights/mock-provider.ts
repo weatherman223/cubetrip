@@ -8,6 +8,15 @@ const AIRLINES = [
 	'JetBlue Airways'
 ];
 
+const CURRENCY_RATES: Record<string, number> = {
+	USD: 1,
+	EUR: 0.92,
+	GBP: 0.85,
+	CAD: 1.38,
+	AUD: 1.5,
+	JPY: 150
+};
+
 const MOCK_FLIGHTS: Array<{
 	priceBase: number;
 	airlineIndex: number;
@@ -19,7 +28,9 @@ const MOCK_FLIGHTS: Array<{
 	{ priceBase: 243, airlineIndex: 1, departHour: 9, durationMin: 310, stops: 1 },
 	{ priceBase: 159, airlineIndex: 3, departHour: 12, durationMin: 180, stops: 0 },
 	{ priceBase: 412, airlineIndex: 2, departHour: 15, durationMin: 255, stops: 0 },
-	{ priceBase: 534, airlineIndex: 4, departHour: 18, durationMin: 385, stops: 1 }
+	{ priceBase: 534, airlineIndex: 4, departHour: 18, durationMin: 385, stops: 1 },
+	{ priceBase: 135, airlineIndex: 4, departHour: 20, durationMin: 465, stops: 2 },
+	{ priceBase: 295, airlineIndex: 1, departHour: 16, durationMin: 420, stops: 2 }
 ];
 
 /** Simple deterministic hash from a string to vary prices per route. */
@@ -36,26 +47,31 @@ export class MockProvider implements FlightProvider {
 		origin: string,
 		destination: string,
 		departDate: string,
-		_returnDate: string
+		returnDate?: string,
+		currency = 'USD'
 	): Promise<FlightSearchResult> {
+		const normalizedCurrency = currency.toUpperCase();
+		const rate = CURRENCY_RATES[normalizedCurrency] ?? 1;
+		const tripFactor = returnDate ? 1 : 0.6;
+		const minUsd = returnDate ? 99 : 59;
 		const seed = simpleHash(`${origin}:${destination}:${departDate}`);
+		const [y, m, d] = departDate.split('-').map(Number);
 
 		const flights: FlightResult[] = MOCK_FLIGHTS.map((template, i) => {
 			// Vary price deterministically per route
 			const priceOffset = ((seed + i * 37) % 120) - 60;
-			const price = Math.max(99, template.priceBase + priceOffset);
+			const baseUsd = Math.max(minUsd, Math.round((template.priceBase + priceOffset) * tripFactor));
+			const price = Math.max(1, Math.round(baseUsd * rate));
 
-			const departureDate = new Date(
-				`${departDate}T${String(template.departHour).padStart(2, '0')}:00:00`
-			);
-			const arrivalDate = new Date(departureDate.getTime() + template.durationMin * 60 * 1000);
+			const departMs = Date.UTC(y, m - 1, d, template.departHour, 0, 0);
+			const arrivalMs = departMs + template.durationMin * 60 * 1000;
 
 			return {
 				price,
-				currency: 'USD',
+				currency: normalizedCurrency,
 				airline: AIRLINES[template.airlineIndex],
-				departureTime: departureDate.toISOString(),
-				arrivalTime: arrivalDate.toISOString(),
+				departureTime: new Date(departMs).toISOString().slice(0, 19),
+				arrivalTime: new Date(arrivalMs).toISOString().slice(0, 19),
 				duration: template.durationMin,
 				stops: template.stops,
 				origin,

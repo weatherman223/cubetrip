@@ -1,6 +1,15 @@
 import { browser } from '$app/environment';
-import { migratePrefs, PREFS_SCHEMA_VERSION } from './preferences-migrations';
+import {
+	migratePrefs,
+	PREFS_SCHEMA_VERSION,
+	SUPPORTED_CURRENCIES,
+	type EventMatchMode,
+	type SupportedCurrency
+} from './preferences-migrations';
 import type { Airport } from '$lib/types';
+
+export { SUPPORTED_CURRENCIES };
+export type { EventMatchMode, SupportedCurrency };
 
 const STORAGE_KEY = 'cubetrip-preferences';
 
@@ -44,6 +53,20 @@ export interface UserPreferences {
 	 * are shown.
 	 */
 	allowedCountries: string[];
+	/** Preferred display/search currency code. */
+	currency: SupportedCurrency;
+	/** Optional maximum round-trip flight price filter in `currency`, or null for no cap. */
+	maxPrice: number | null;
+	/** Maximum flight stops filter (0 = nonstop, 1 = max 1 stop, null = any). */
+	maxStops: 0 | 1 | null;
+	/** Whether selected events match competitions with 'any' or 'all' of the chosen events. */
+	eventMatchMode: EventMatchMode;
+	/** Whether to allow return flights departing on the same evening after a comp ends. */
+	allowSameDayReturn: boolean;
+	/** Minimum minutes before first event / comp start when arriving by flight (0–360). */
+	arrivalBufferMinutes: number;
+	/** Minimum minutes after last event / comp end before return flight departure (0–360). */
+	departureBufferMinutes: number;
 }
 
 /** Half the equator in km — used as the "no limit" sentinel for maxDistanceKm. */
@@ -61,7 +84,14 @@ const defaults: UserPreferences = {
 	maxDaysBeforeComp: 3,
 	skipClosedFlights: true,
 	maxDistanceKm: MAX_DISTANCE_KM,
-	allowedCountries: []
+	allowedCountries: [],
+	currency: 'USD',
+	maxPrice: null,
+	maxStops: null,
+	eventMatchMode: 'any',
+	allowSameDayReturn: false,
+	arrivalBufferMinutes: 90,
+	departureBufferMinutes: 120
 };
 
 function load(): UserPreferences {

@@ -11,9 +11,11 @@ import { logger } from '$lib/server/logger';
 import { apiError } from '$lib/server/api-errors';
 
 const IATA_RE = /^[A-Z]{3}$/;
+const SUPPORTED_CURRENCIES = new Set(['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY']);
+const ALLOWED_MAX_STOPS = new Set(['0', '1', '2']);
 
 /**
- * GET /api/flights?origin=DEN&destination=LAX&departDate=YYYY-MM-DD&returnDate=YYYY-MM-DD
+ * GET /api/flights?origin=DEN&destination=LAX&departDate=YYYY-MM-DD[&returnDate=YYYY-MM-DD][&currency=USD][&maxStops=0|1|2]
  * Scrapes Google Flights for prices. Results are cached with two negative-cache kinds:
  *   - `flights:empty:*` — a successful scrape that found zero flights. Returned as
  *     200 with `{ flights: [] }`. The client maps this to an `empty` result and adds
@@ -29,7 +31,9 @@ export const GET: RequestHandler = async ({ url }) => {
 	const origin = url.searchParams.get('origin')?.toUpperCase();
 	const destination = url.searchParams.get('destination')?.toUpperCase();
 	const departDate = url.searchParams.get('departDate');
-	const returnDate = url.searchParams.get('returnDate');
+	const returnDateParam = url.searchParams.get('returnDate');
+	const currencyParam = url.searchParams.get('currency');
+	const maxStopsParam = url.searchParams.get('maxStops');
 
 	if (!origin || !IATA_RE.test(origin)) {
 		return apiError('INVALID_PARAMETER', 'Invalid or missing origin IATA code', 400);
@@ -40,18 +44,44 @@ export const GET: RequestHandler = async ({ url }) => {
 	if (!departDate || !isValidDate(departDate)) {
 		return apiError('INVALID_PARAMETER', 'Invalid or missing departDate (YYYY-MM-DD)', 400);
 	}
-	if (!returnDate || !isValidDate(returnDate)) {
-		return apiError('INVALID_PARAMETER', 'Invalid or missing returnDate (YYYY-MM-DD)', 400);
+	if (returnDateParam !== null && !isValidDate(returnDateParam)) {
+		return apiError('INVALID_PARAMETER', 'Invalid returnDate (YYYY-MM-DD)', 400);
+	}
+	const returnDate = returnDateParam ?? undefined;
+
+	const currency = currencyParam !== null ? currencyParam.toUpperCase() : 'USD';
+	if (!SUPPORTED_CURRENCIES.has(currency)) {
+		return apiError(
+			'INVALID_PARAMETER',
+			'Unsupported currency (allowed: USD, EUR, GBP, CAD, AUD, JPY)',
+			400
+		);
 	}
 
-	// Build the Google Flights deep link (always available as fallback)
-	const tfs = encodeFlightSearch(origin, destination, departDate, returnDate);
-	const fallbackUrl = buildFlightsUrl(tfs);
+	let maxStops: number | undefined;
+	if (maxStopsParam !== null) {
+		if (!ALLOWED_MAX_STOPS.has(maxStopsParam)) {
+			return apiError('INVALID_PARAMETER', 'Invalid maxStops (allowed: 0, 1, 2)', 400);
+		}
+		maxStops = Number(maxStopsParam);
+	}
+
+	// Build the Google Flights deep link (always available as fallback).
+	// maxStops is applied only to the deep link so the SQLite cache is not fragmented.
+	const tfs =
+		maxStops !== undefined
+			? encodeFlightSearch(origin, destination, departDate, returnDate, { maxStops })
+			: encodeFlightSearch(origin, destination, departDate, returnDate);
+	const fallbackUrl = buildFlightsUrl(tfs, currency);
 
 	const skipCache = url.searchParams.get('nocache') === '1';
 
+	const retSegment = returnDate ?? 'oneway';
+	const currSuffix = currency === 'USD' ? '' : ':' + currency;
+	const keySuffix = `${origin}:${destination}:${departDate}:${retSegment}${currSuffix}`;
+
 	// Check positive cache
-	const cacheKey = `flights:${origin}:${destination}:${departDate}:${returnDate}`;
+	const cacheKey = `flights:${keySuffix}`;
 	if (!skipCache) {
 		const cached = getCache<FlightSearchResult>(cacheKey);
 		if (cached) return json({ ...cached, fallbackUrl });
@@ -61,8 +91,8 @@ export const GET: RequestHandler = async ({ url }) => {
 	// inventory" signal that drives the client's no-inventory skip set; failKey
 	// is the transient "scrape errored" signal that surfaces as 503 so the
 	// client retries on refresh.
-	const emptyKey = `flights:empty:${origin}:${destination}:${departDate}:${returnDate}`;
-	const failKey = `flights:fail:${origin}:${destination}:${departDate}:${returnDate}`;
+	const emptyKey = `flights:empty:${keySuffix}`;
+	const failKey = `flights:fail:${keySuffix}`;
 
 	if (!skipCache) {
 		if (getCache<boolean>(emptyKey)) {
@@ -77,7 +107,7 @@ export const GET: RequestHandler = async ({ url }) => {
 
 	try {
 		const result = await withCoalesce(cacheKey, () =>
-			flightProvider.searchFlights(origin, destination, departDate, returnDate)
+			flightProvider.searchFlights(origin, destination, departDate, returnDate, currency)
 		);
 
 		if (result.flights.length > 0) {

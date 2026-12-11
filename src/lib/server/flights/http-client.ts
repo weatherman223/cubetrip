@@ -48,8 +48,8 @@ class FlightFetchError extends Error {
  * Fetch the Google Flights search page HTML for a given tfs parameter.
  * Includes User-Agent rotation and retry with exponential backoff.
  */
-export async function fetchFlightPage(tfsParam: string): Promise<string> {
-	const url = `https://www.google.com/travel/flights/search?tfs=${encodeURIComponent(tfsParam)}&hl=en&curr=USD`;
+export async function fetchFlightPage(tfsParam: string, currency = 'USD'): Promise<string> {
+	const url = `https://www.google.com/travel/flights/search?tfs=${encodeURIComponent(tfsParam)}&hl=en&curr=${encodeURIComponent(currency)}`;
 
 	let lastError: Error | null = null;
 

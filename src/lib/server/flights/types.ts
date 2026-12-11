@@ -1,7 +1,7 @@
 export interface FlightResult {
 	price: number;
-	/** Price currency — always USD. Google Flights results are scraped in USD regardless of route. */
-	currency: 'USD';
+	/** Price currency ISO-4217 code (e.g., "USD", "EUR", "JPY"). */
+	currency: string;
 	airline: string;
 	departureTime: string;
 	arrivalTime: string;
@@ -21,6 +21,7 @@ export interface FlightProvider {
 		origin: string,
 		destination: string,
 		departDate: string,
-		returnDate: string
+		returnDate?: string,
+		currency?: string
 	): Promise<FlightSearchResult>;
 }

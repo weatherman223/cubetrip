@@ -34,11 +34,11 @@ export class FlightParseError extends Error {
  * Returns [] only for a successfully parsed payload containing no itineraries;
  * throws FlightParseError when the payload can't be extracted or recognized.
  */
-export function parseFlightResponse(html: string): FlightResult[] {
+export function parseFlightResponse(html: string, currency = 'USD'): FlightResult[] {
 	try {
 		const payload = extractPayload(html);
 		const airlineMap = buildAirlineMap(payload);
-		return extractFlights(payload, airlineMap);
+		return extractFlights(payload, airlineMap, currency);
 	} catch (err) {
 		if (err instanceof FlightParseError) throw err;
 		throw new FlightParseError(
@@ -174,7 +174,11 @@ function buildAirlineMap(payload: Payload): Map<string, string> {
 /**
  * Extract individual flights from the payload.
  */
-function extractFlights(payload: Payload, airlineMap: Map<string, string>): FlightResult[] {
+function extractFlights(
+	payload: Payload,
+	airlineMap: Map<string, string>,
+	currency = 'USD'
+): FlightResult[] {
 	const flights: FlightResult[] = [];
 	const seen = new Set<string>();
 
@@ -206,7 +210,7 @@ function extractFlights(payload: Payload, airlineMap: Map<string, string>): Flig
 		if (!Array.isArray(list)) return;
 		for (const k of list) {
 			try {
-				const flight = parseOneFlight(k, airlineMap);
+				const flight = parseOneFlight(k, airlineMap, currency);
 				if (!flight) continue;
 				// Dedup in case the same itinerary appears in both Best and Other lists
 				const key = `${flight.price}|${flight.airline}|${flight.departureTime}|${flight.arrivalTime}|${flight.origin}|${flight.destination}`;
@@ -228,7 +232,11 @@ function extractFlights(payload: Payload, airlineMap: Map<string, string>): Flig
 /**
  * Parse a single flight entry from the payload.
  */
-function parseOneFlight(k: Payload, airlineMap: Map<string, string>): FlightResult | null {
+function parseOneFlight(
+	k: Payload,
+	airlineMap: Map<string, string>,
+	currency = 'USD'
+): FlightResult | null {
 	const price = k[IDX_PRICE[0]]?.[IDX_PRICE[1]]?.[IDX_PRICE[2]];
 	if (typeof price !== 'number' || price <= 0) return null;
 
@@ -264,7 +272,7 @@ function parseOneFlight(k: Payload, airlineMap: Map<string, string>): FlightResu
 
 	return {
 		price,
-		currency: 'USD',
+		currency,
 		airline: airlineName,
 		departureTime: combineDateAndTime(departDate, departTime),
 		arrivalTime: combineDateAndTime(arrivalDate, arrivalTime),

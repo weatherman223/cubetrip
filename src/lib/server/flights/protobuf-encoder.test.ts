@@ -53,6 +53,7 @@ function decode(base64: string) {
 	return Info.decode(buffer) as unknown as {
 		data: Array<{
 			date: string;
+			maxStops?: number;
 			fromAirport: { airport: string };
 			toAirport: { airport: string };
 		}>;
@@ -114,6 +115,34 @@ describe('encodeFlightSearch', () => {
 		const bytes = Buffer.from(result, 'base64');
 		expect(bytes.toString('base64')).toBe(result);
 	});
+
+	it('encodes maxStops=0 on all legs when specified', () => {
+		const oneWay = decode(
+			encodeFlightSearch('DEN', 'LAX', '2025-08-01', undefined, { maxStops: 0 })
+		);
+		expect(Object.prototype.hasOwnProperty.call(oneWay.data[0], 'maxStops')).toBe(true);
+		expect(oneWay.data[0].maxStops).toBe(0);
+
+		const roundTrip = decode(
+			encodeFlightSearch('DEN', 'LAX', '2025-08-01', '2025-08-05', { maxStops: 0 })
+		);
+		expect(roundTrip.data[0].maxStops).toBe(0);
+		expect(roundTrip.data[1].maxStops).toBe(0);
+	});
+
+	it('encodes maxStops=1 on all legs when specified', () => {
+		const decoded = decode(
+			encodeFlightSearch('DEN', 'LAX', '2025-08-01', '2025-08-05', { maxStops: 1 })
+		);
+		expect(decoded.data[0].maxStops).toBe(1);
+		expect(decoded.data[1].maxStops).toBe(1);
+	});
+
+	it('omits maxStops when options are not provided', () => {
+		const decoded = decode(encodeFlightSearch('DEN', 'LAX', '2025-08-01', '2025-08-05'));
+		expect(Object.prototype.hasOwnProperty.call(decoded.data[0], 'maxStops')).toBe(false);
+		expect(Object.prototype.hasOwnProperty.call(decoded.data[1], 'maxStops')).toBe(false);
+	});
 });
 
 describe('buildFlightsUrl', () => {
@@ -134,9 +163,12 @@ describe('buildFlightsUrl', () => {
 		expect(url).toContain('curr=USD');
 	});
 
-	it('accepts custom currency', () => {
+	it('accepts custom currency and URI-encodes it', () => {
 		const url = buildFlightsUrl('test', 'EUR');
 		expect(url).toContain('curr=EUR');
 		expect(url).not.toContain('curr=USD');
+
+		const encodedUrl = buildFlightsUrl('test', 'US&D');
+		expect(encodedUrl).toContain('curr=US%26D');
 	});
 });

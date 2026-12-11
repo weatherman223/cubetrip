@@ -4,9 +4,19 @@ import { MockProvider } from './mock-provider';
 describe('MockProvider', () => {
 	const provider = new MockProvider();
 
-	it('returns exactly 5 flights', async () => {
+	it('returns multiple varied itineraries spanning stops and times of day', async () => {
 		const result = await provider.searchFlights('DEN', 'LAX', '2025-08-01', '2025-08-05');
-		expect(result.flights).toHaveLength(5);
+		expect(result.flights.length).toBeGreaterThanOrEqual(5);
+
+		const stops = new Set(result.flights.map((f) => f.stops));
+		expect(stops.has(0)).toBe(true);
+		expect(stops.has(1)).toBe(true);
+		expect(stops.has(2)).toBe(true);
+
+		const departHours = result.flights.map((f) => Number(f.departureTime.slice(11, 13)));
+		expect(departHours.some((h) => h < 12)).toBe(true); // morning
+		expect(departHours.some((h) => h >= 12 && h < 18)).toBe(true); // afternoon
+		expect(departHours.some((h) => h >= 18)).toBe(true); // evening
 	});
 
 	it('sorted by price ascending', async () => {
@@ -59,10 +69,26 @@ describe('MockProvider', () => {
 		}
 	});
 
-	it('currency always USD', async () => {
-		const result = await provider.searchFlights('DEN', 'LAX', '2025-08-01', '2025-08-05');
-		for (const flight of result.flights) {
+	it('currency defaults to USD and scales for supported currencies', async () => {
+		const usd = await provider.searchFlights('DEN', 'LAX', '2025-08-01', '2025-08-05');
+		for (const flight of usd.flights) {
 			expect(flight.currency).toBe('USD');
 		}
+
+		const eur = await provider.searchFlights('DEN', 'LAX', '2025-08-01', '2025-08-05', 'eur');
+		expect(eur.flights.every((f) => f.currency === 'EUR')).toBe(true);
+		expect(eur.flights[0].price).toBeLessThan(usd.flights[0].price);
+
+		const jpy = await provider.searchFlights('DEN', 'LAX', '2025-08-01', '2025-08-05', 'JPY');
+		expect(jpy.flights.every((f) => f.currency === 'JPY')).toBe(true);
+		expect(jpy.flights[0].price).toBeGreaterThan(usd.flights[0].price * 100);
+	});
+
+	it('supports one-way searches (returnDate undefined) with lower prices than round-trip', async () => {
+		const roundTrip = await provider.searchFlights('DEN', 'LAX', '2025-08-01', '2025-08-05');
+		const oneWay = await provider.searchFlights('DEN', 'LAX', '2025-08-01');
+		expect(oneWay.flights.length).toBeGreaterThanOrEqual(5);
+		expect(oneWay.flights[0].currency).toBe('USD');
+		expect(oneWay.flights[0].price).toBeLessThan(roundTrip.flights[0].price);
 	});
 });

@@ -49,6 +49,8 @@ vi.mock('$lib/server/flights/request-queue', () => {
 import { GET } from './+server';
 import { flightProvider } from '$lib/server/flights';
 import { getCache, setCache, TTL } from '$lib/server/cache';
+import { withCoalesce } from '$lib/server/cache/coalesce';
+import { encodeFlightSearch, buildFlightsUrl } from '$lib/server/flights/protobuf-encoder';
 import { QueueFullError } from '$lib/server/flights/request-queue';
 
 const event = (searchParams: Record<string, string>) => makeEvent('/api/flights', searchParams);
@@ -66,6 +68,9 @@ describe('GET /api/flights', () => {
 		vi.mocked(flightProvider.searchFlights).mockReset();
 		vi.mocked(getCache).mockReset().mockReturnValue(null);
 		vi.mocked(setCache).mockReset();
+		vi.mocked(withCoalesce).mockClear();
+		vi.mocked(encodeFlightSearch).mockClear();
+		vi.mocked(buildFlightsUrl).mockClear();
 	});
 
 	afterEach(() => {
@@ -220,5 +225,139 @@ describe('GET /api/flights', () => {
 		const response = await GET(event(validParams));
 		const body = await response.json();
 		expect(body.fallbackUrl).toBe('https://www.google.com/travel/flights/mock');
+	});
+
+	it('supports optional returnDate (one-way) with :oneway cache and coalesce keys', async () => {
+		const { returnDate: _omit, ...oneWayParams } = validParams;
+		const result = {
+			flights: [{ price: 110, currency: 'USD', airline: 'United' }],
+			fetchedAt: '2025-07-01T00:00:00Z'
+		};
+		vi.mocked(flightProvider.searchFlights).mockResolvedValue(result as any);
+
+		const response = await GET(event(oneWayParams));
+		expect(response.status).toBe(200);
+		expect(encodeFlightSearch).toHaveBeenCalledWith('DEN', 'LAX', '2025-08-01', undefined);
+		expect(buildFlightsUrl).toHaveBeenCalledWith('mock-tfs', 'USD');
+		expect(withCoalesce).toHaveBeenCalledWith(
+			'flights:DEN:LAX:2025-08-01:oneway',
+			expect.any(Function)
+		);
+		expect(flightProvider.searchFlights).toHaveBeenCalledWith(
+			'DEN',
+			'LAX',
+			'2025-08-01',
+			undefined,
+			'USD'
+		);
+		expect(setCache).toHaveBeenCalledWith('flights:DEN:LAX:2025-08-01:oneway', result, TTL.FLIGHTS);
+	});
+
+	it('returns 400 when returnDate is provided but invalid', async () => {
+		const response = await GET(event({ ...validParams, returnDate: '2025-99-99' }));
+		expect(response.status).toBe(400);
+		const body = await response.json();
+		expect(body.code).toBe('INVALID_PARAMETER');
+		expect(body.error).toMatch(/returnDate/i);
+	});
+
+	it('normalizes currency case-insensitively and namespaces non-USD cache keys', async () => {
+		const result = {
+			flights: [{ price: 180, currency: 'EUR', airline: 'Lufthansa' }],
+			fetchedAt: '2025-07-01T00:00:00Z'
+		};
+		vi.mocked(flightProvider.searchFlights).mockResolvedValue(result as any);
+
+		const response = await GET(event({ ...validParams, currency: 'eur' }));
+		expect(response.status).toBe(200);
+		expect(buildFlightsUrl).toHaveBeenCalledWith('mock-tfs', 'EUR');
+		expect(withCoalesce).toHaveBeenCalledWith(
+			'flights:DEN:LAX:2025-08-01:2025-08-05:EUR',
+			expect.any(Function)
+		);
+		expect(flightProvider.searchFlights).toHaveBeenCalledWith(
+			'DEN',
+			'LAX',
+			'2025-08-01',
+			'2025-08-05',
+			'EUR'
+		);
+		expect(setCache).toHaveBeenCalledWith(
+			'flights:DEN:LAX:2025-08-01:2025-08-05:EUR',
+			result,
+			TTL.FLIGHTS
+		);
+	});
+
+	it('namespaces emptyKey and failKey for one-way + non-USD currency', async () => {
+		const { returnDate: _omit, ...oneWayParams } = validParams;
+		vi.mocked(flightProvider.searchFlights).mockResolvedValue({
+			flights: [],
+			fetchedAt: '2025-07-01T00:00:00Z'
+		});
+		const emptyRes = await GET(event({ ...oneWayParams, currency: 'JPY' }));
+		expect(emptyRes.status).toBe(200);
+		expect(setCache).toHaveBeenCalledWith(
+			'flights:empty:DEN:LAX:2025-08-01:oneway:JPY',
+			true,
+			TTL.FLIGHTS_EMPTY
+		);
+
+		vi.mocked(flightProvider.searchFlights).mockRejectedValue(new Error('fail'));
+		const failRes = await GET(event({ ...oneWayParams, currency: 'JPY' }));
+		expect(failRes.status).toBe(503);
+		expect(setCache).toHaveBeenCalledWith(
+			'flights:fail:DEN:LAX:2025-08-01:oneway:JPY',
+			true,
+			TTL.FLIGHT_FAILURE
+		);
+	});
+
+	it('returns 400 for unsupported currency', async () => {
+		const response = await GET(event({ ...validParams, currency: 'XYZ' }));
+		expect(response.status).toBe(400);
+		const body = await response.json();
+		expect(body.code).toBe('INVALID_PARAMETER');
+		expect(body.error).toMatch(/currency/i);
+	});
+
+	it('passes valid maxStops only to encodeFlightSearch without fragmenting cacheKey', async () => {
+		const result = {
+			flights: [{ price: 220, currency: 'USD', airline: 'Delta' }],
+			fetchedAt: '2025-07-01T00:00:00Z'
+		};
+		vi.mocked(flightProvider.searchFlights).mockResolvedValue(result as any);
+
+		const response = await GET(event({ ...validParams, maxStops: '0' }));
+		expect(response.status).toBe(200);
+		expect(encodeFlightSearch).toHaveBeenCalledWith('DEN', 'LAX', '2025-08-01', '2025-08-05', {
+			maxStops: 0
+		});
+		expect(withCoalesce).toHaveBeenCalledWith(
+			'flights:DEN:LAX:2025-08-01:2025-08-05',
+			expect.any(Function)
+		);
+		expect(flightProvider.searchFlights).toHaveBeenCalledWith(
+			'DEN',
+			'LAX',
+			'2025-08-01',
+			'2025-08-05',
+			'USD'
+		);
+		expect(setCache).toHaveBeenCalledWith(
+			'flights:DEN:LAX:2025-08-01:2025-08-05',
+			result,
+			TTL.FLIGHTS
+		);
+	});
+
+	it('returns 400 for invalid maxStops', async () => {
+		for (const bad of ['3', '-1', 'nonstop']) {
+			const response = await GET(event({ ...validParams, maxStops: bad }));
+			expect(response.status).toBe(400);
+			const body = await response.json();
+			expect(body.code).toBe('INVALID_PARAMETER');
+			expect(body.error).toMatch(/maxStops/i);
+		}
 	});
 });

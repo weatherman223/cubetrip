@@ -10,14 +10,15 @@ export class GoogleFlightsProtobufProvider implements FlightProvider {
 		origin: string,
 		destination: string,
 		departDate: string,
-		returnDate: string
+		returnDate?: string,
+		currency = 'USD'
 	): Promise<FlightSearchResult> {
 		try {
 			const tfs = encodeFlightSearch(origin, destination, departDate, returnDate);
 
 			// Only the HTTP fetch goes through the queue — encoding and parsing are instant
-			const html = await flightQueue.enqueue(() => fetchFlightPage(tfs));
-			const flights = parseFlightResponse(html);
+			const html = await flightQueue.enqueue(() => fetchFlightPage(tfs, currency));
+			const flights = parseFlightResponse(html, currency);
 
 			flights.sort((a, b) => a.price - b.price);
 

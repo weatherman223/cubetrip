@@ -28,6 +28,7 @@ vi.mock('./request-queue', () => {
 });
 
 import { GoogleFlightsProtobufProvider } from './google-flights-provider';
+import { encodeFlightSearch } from './protobuf-encoder';
 import { parseFlightResponse } from './response-parser';
 import { fetchFlightPage } from './http-client';
 import { QueueFullError, flightQueue } from './request-queue';
@@ -36,8 +37,9 @@ describe('GoogleFlightsProtobufProvider', () => {
 	let provider: GoogleFlightsProtobufProvider;
 
 	beforeEach(() => {
-		vi.mocked(parseFlightResponse).mockReturnValue([]);
-		vi.mocked(fetchFlightPage).mockResolvedValue('<html>mock</html>');
+		vi.mocked(encodeFlightSearch).mockClear().mockReturnValue('mock-tfs');
+		vi.mocked(parseFlightResponse).mockClear().mockReturnValue([]);
+		vi.mocked(fetchFlightPage).mockClear().mockResolvedValue('<html>mock</html>');
 		vi.mocked(flightQueue.enqueue).mockImplementation(
 			(fn: () => Promise<unknown>) => fn() as Promise<never>
 		);
@@ -143,5 +145,13 @@ describe('GoogleFlightsProtobufProvider', () => {
 		vi.mocked(parseFlightResponse).mockReturnValue([]);
 		const successResult = await provider.searchFlights('DEN', 'LAX', '2025-08-01', '2025-08-05');
 		expect(successResult.fetchedAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+	});
+
+	it('threads optional returnDate and currency through encoder, fetcher, and parser', async () => {
+		await provider.searchFlights('DEN', 'NRT', '2025-08-01', undefined, 'JPY');
+
+		expect(encodeFlightSearch).toHaveBeenCalledWith('DEN', 'NRT', '2025-08-01', undefined);
+		expect(fetchFlightPage).toHaveBeenCalledWith('mock-tfs', 'JPY');
+		expect(parseFlightResponse).toHaveBeenCalledWith('<html>mock</html>', 'JPY');
 	});
 });

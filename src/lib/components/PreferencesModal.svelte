@@ -53,6 +53,8 @@
 		homeAirport = airport.iata;
 		homeLat = airport.latitude;
 		homeLng = airport.longitude;
+		// Clear any additional origin that collides with the new primary.
+		additionalOrigins = additionalOrigins.filter((a) => a.iata !== airport.iata);
 	}
 
 	// Suggest up to 5 nearby airports (within 120 km) that aren't the primary or

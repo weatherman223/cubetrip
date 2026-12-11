@@ -18,7 +18,13 @@ vi.mock('$lib/server/flights', () => ({
 vi.mock('$lib/server/cache', () => ({
 	getCache: vi.fn(() => null),
 	setCache: vi.fn(),
-	TTL: { COMPETITIONS: 3600000, WCIF: 7200000, FLIGHTS: 43200000 }
+	TTL: {
+		COMPETITIONS: 3600000,
+		WCIF: 7200000,
+		FLIGHTS: 43200000,
+		FLIGHTS_EMPTY: 43200000,
+		FLIGHT_FAILURE: 300000
+	}
 }));
 
 vi.mock('$lib/server/cache/coalesce', () => ({
@@ -151,7 +157,7 @@ describe('GET /api/flights', () => {
 		expect(body.code).toBe('QUEUE_FULL');
 	});
 
-	it('returns 503 with SCRAPE_UNAVAILABLE on fresh scrape failure', async () => {
+	it('returns 503 with SCRAPE_UNAVAILABLE on fresh scrape failure and caches with FLIGHT_FAILURE TTL', async () => {
 		vi.mocked(flightProvider.searchFlights).mockRejectedValue(new Error('scrape failed'));
 
 		const response = await GET(event(validParams));
@@ -160,6 +166,11 @@ describe('GET /api/flights', () => {
 		expect(body.code).toBe('SCRAPE_UNAVAILABLE');
 		expect(body.error).toMatch(/temporarily unavailable/i);
 		expect(body.fallbackUrl).toBeTruthy();
+		expect(setCache).toHaveBeenCalledWith(
+			'flights:fail:DEN:LAX:2025-08-01:2025-08-05',
+			true,
+			TTL.FLIGHT_FAILURE
+		);
 	});
 
 	it('caches successful results with FLIGHTS TTL', async () => {
@@ -195,7 +206,7 @@ describe('GET /api/flights', () => {
 		expect(setCache).toHaveBeenCalledWith(
 			'flights:empty:DEN:LAX:2025-08-01:2025-08-05',
 			true,
-			5 * 60 * 1000
+			TTL.FLIGHTS_EMPTY
 		);
 	});
 

@@ -2,6 +2,26 @@
 
 All notable changes to CubeTrip are recorded here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [SemVer](https://semver.org/).
 
+## [0.3.2] — 2026-12-11
+
+A reliability, cache-hygiene, and airport-dataset cleanup release: flight searches now pick the cheapest in-time itinerary per route, throttle client concurrency with `429` retries and cancellation, compact SQLite cache freelist pages automatically, and drop non-commercial airfields from the bundled airport list.
+
+### Fixed
+
+- **Pick cheapest in-time itinerary per route instead of blindly `data.flights[0]`** (`pickBestFlight` in `flight-search.ts`). When the cheapest fare on a route arrives after the competition starts while a slightly pricier itinerary arrives in time, Mode A no longer widens needlessly or hides the competition under `allowPartial = false`; falls back to `flights[0]` only when every itinerary is late, and `RouteEvent` prices reflect the chosen itinerary.
+- **Bound client-side concurrency, retry `429`s, and abort stale searches.** `fetchFlightsForCompetitions` now uses a `MAX_CONCURRENT_COMPS = 5` worker pool instead of bursting all competitions into the server's 100-slot queue at once; `fetchFlightForAirport` retries `429` responses up to 2 times honoring `Retry-After` (default 2s, capped at 5s); and `AbortSignal` is threaded end-to-end with `AbortController` cleanup in `+page.svelte` on new searches, filter changes, and `goHome()`.
+- **Deduplicate primary home airport from `additionalOrigins` in `PreferencesModal.svelte`**, matching `SearchHero.svelte` so switching primary airports can't leave a duplicate entry in `additionalHomeAirports`.
+- **SQLite cache auto-vacuum and clean timer shutdown.** `db.ts` now enables `auto_vacuum = INCREMENTAL` (with a one-time `VACUUM` on existing DBs), runs `incremental_vacuum(100)` inside `cleanExpired()` to reclaim freed pages, and calls `.unref()` on the hourly cleanup interval.
+
+### Changed
+
+- **Unify `/api/flights` negative-cache TTLs.** Added `TTL.FLIGHTS_EMPTY` (12 hours) in `constants.ts` so confirmed zero-service routes stay cached longer, removed the duplicated local `FAILURE_TTL`, and wired `emptyKey` to `TTL.FLIGHTS_EMPTY` and `failKey` to `TTL.FLIGHT_FAILURE`.
+- **Sync and prune commercial airports from upstream OurAirports.** Merged the latest `ourairports-data/airports.csv` (+27 new commercial airports) and removed all entries without scheduled commercial airline service (`scheduled_service !== "yes"`, heliports, seaplane bases, closed airfields, and missing/invalid 3-letter IATA codes), shrinking `airports.csv` from 84,934 rows (12.56 MB) to 4,008 rows (906.6 KB) and `src/lib/data/airports.json` from 4,176 to 4,008 entries.
+
+### Tests
+
+- 363 tests across 23 files (was 349): 10 new `flight-search.test.ts` tests (cheapest in-time itinerary selection, `429` `Retry-After` retries, concurrency cap, `AbortSignal` cancellation), 4 new `db.test.ts` incremental auto-vacuum tests, and updated `/api/flights` TTL assertions.
+
 ## [0.3.1] — 2026-07-15
 
 A housekeeping release from a whole-repo over-engineering audit: nine findings adversarially verified, eight applied, one rejected. Net −416 lines and one fewer API route, with no intended behavior change.

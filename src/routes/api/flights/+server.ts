@@ -11,7 +11,6 @@ import { logger } from '$lib/server/logger';
 import { apiError } from '$lib/server/api-errors';
 
 const IATA_RE = /^[A-Z]{3}$/;
-const FAILURE_TTL = 5 * 60 * 1000; // 5 minutes — short enough to recover from transient failures
 
 /**
  * GET /api/flights?origin=DEN&destination=LAX&departDate=YYYY-MM-DD&returnDate=YYYY-MM-DD
@@ -86,7 +85,7 @@ export const GET: RequestHandler = async ({ url }) => {
 		} else {
 			// Scrape succeeded but route has no inventory. Sticky — the client
 			// reads this as `empty` and skips the route on later days.
-			setCache(emptyKey, true, FAILURE_TTL);
+			setCache(emptyKey, true, TTL.FLIGHTS_EMPTY);
 		}
 
 		return json({ ...result, fallbackUrl });
@@ -98,7 +97,7 @@ export const GET: RequestHandler = async ({ url }) => {
 		}
 		logger.error({ err }, 'flight search failed');
 		// Transient — don't pollute the no-inventory signal.
-		setCache(failKey, true, FAILURE_TTL);
+		setCache(failKey, true, TTL.FLIGHT_FAILURE);
 		return apiError('SCRAPE_UNAVAILABLE', 'Flight data temporarily unavailable', 503, {
 			fallbackUrl
 		});

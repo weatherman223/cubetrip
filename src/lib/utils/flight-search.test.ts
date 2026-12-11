@@ -446,6 +446,287 @@ describe('fetchFlightForAirport', () => {
 			expect(result).not.toBeNull();
 		});
 	});
+
+	describe('cheapest in-time itinerary selection', () => {
+		const comp = makeEnrichedCompetition({
+			start_date: '2025-08-15',
+			end_date: '2025-08-16',
+			wcif: null
+		});
+		const ctx = { compId: 'TestComp2025', compName: 'Test Comp' };
+
+		it('picks the cheapest in-time itinerary when data.flights[0] arrives late', async () => {
+			const lateCheapest = makeFlightResult({
+				origin: 'DEN',
+				destination: 'LAX',
+				price: 150,
+				arrivalTime: '2025-08-15T10:00:00' // lands on comp start_date → late
+			});
+			const inTimeSecond = makeFlightResult({
+				origin: 'DEN',
+				destination: 'LAX',
+				price: 240,
+				arrivalTime: '2025-08-14T22:00:00' // lands day before → in time
+			});
+			const inTimeThird = makeFlightResult({
+				origin: 'DEN',
+				destination: 'LAX',
+				price: 310,
+				arrivalTime: '2025-08-14T18:00:00'
+			});
+			global.fetch = vi
+				.fn()
+				.mockResolvedValue(makeFetchResponse([lateCheapest, inTimeSecond, inTimeThird]));
+
+			const events: Array<{ kind: string; price?: number }> = [];
+			const result = await fetchFlightForAirport(
+				'DEN',
+				'LAX',
+				'2025-08-14',
+				'2025-08-17',
+				false,
+				1,
+				(e) => events.push({ kind: e.kind, price: e.price }),
+				ctx,
+				comp
+			);
+
+			expect(result.kind).toBe('hit');
+			if (result.kind !== 'hit') throw new Error('expected hit');
+			expect(result.result.flight.price).toBe(240);
+			expect(result.result.flight.arrivalTime).toBe('2025-08-14T22:00:00');
+			expect(events).toEqual([
+				{ kind: 'start', price: undefined },
+				{ kind: 'hit', price: 240 }
+			]);
+		});
+
+		it('falls back to data.flights[0] when all returned itineraries are late', async () => {
+			const lateCheapest = makeFlightResult({
+				origin: 'DEN',
+				destination: 'LAX',
+				price: 150,
+				arrivalTime: '2025-08-15T10:00:00'
+			});
+			const lateSecond = makeFlightResult({
+				origin: 'DEN',
+				destination: 'LAX',
+				price: 240,
+				arrivalTime: '2025-08-15T14:00:00'
+			});
+			global.fetch = vi.fn().mockResolvedValue(makeFetchResponse([lateCheapest, lateSecond]));
+
+			const events: Array<{ kind: string; price?: number }> = [];
+			const result = await fetchFlightForAirport(
+				'DEN',
+				'LAX',
+				'2025-08-14',
+				'2025-08-17',
+				false,
+				1,
+				(e) => events.push({ kind: e.kind, price: e.price }),
+				ctx,
+				comp
+			);
+
+			expect(result.kind).toBe('hit');
+			if (result.kind !== 'hit') throw new Error('expected hit');
+			expect(result.result.flight.price).toBe(150);
+			expect(events).toEqual([
+				{ kind: 'start', price: undefined },
+				{ kind: 'hit', price: 150 }
+			]);
+		});
+	});
+
+	describe('429 retry and AbortSignal', () => {
+		const ctx = { compId: 'TestComp2025', compName: 'Test Comp' };
+
+		it('retries 429 responses honoring Retry-After header and emits single terminal hit', async () => {
+			vi.useFakeTimers();
+			try {
+				const flight = makeFlightResult({ origin: 'DEN', destination: 'LAX', price: 215 });
+				const fetchMock = vi
+					.fn()
+					.mockResolvedValueOnce({
+						ok: false,
+						status: 429,
+						headers: new Headers({ 'Retry-After': '1' }),
+						json: async () => ({ error: 'Queue full' })
+					} as unknown as Response)
+					.mockResolvedValueOnce(makeFetchResponse([flight]));
+				global.fetch = fetchMock;
+
+				const events: string[] = [];
+				const promise = fetchFlightForAirport(
+					'DEN',
+					'LAX',
+					'2025-08-14',
+					'2025-08-17',
+					false,
+					1,
+					(e) => events.push(e.kind === 'hit' ? `hit:${e.price}` : e.kind),
+					ctx
+				);
+
+				await vi.advanceTimersByTimeAsync(999);
+				expect(fetchMock).toHaveBeenCalledTimes(1);
+
+				await vi.advanceTimersByTimeAsync(1);
+				const result = await promise;
+
+				expect(fetchMock).toHaveBeenCalledTimes(2);
+				expect(result.kind).toBe('hit');
+				expect(events).toEqual(['start', 'hit:215']);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it('caps Retry-After at 5s and defaults to 2s when header is absent', async () => {
+			vi.useFakeTimers();
+			try {
+				const flight = makeFlightResult({ origin: 'DEN', destination: 'LAX', price: 199 });
+				const fetchMock = vi
+					.fn()
+					.mockResolvedValueOnce({
+						ok: false,
+						status: 429,
+						headers: new Headers({ 'Retry-After': '30' }),
+						json: async () => ({})
+					} as unknown as Response)
+					.mockResolvedValueOnce({
+						ok: false,
+						status: 429,
+						headers: new Headers(),
+						json: async () => ({})
+					} as unknown as Response)
+					.mockResolvedValueOnce(makeFetchResponse([flight]));
+				global.fetch = fetchMock;
+
+				const promise = fetchFlightForAirport('DEN', 'LAX', '2025-08-14', '2025-08-17');
+
+				// First retry capped at 5000ms (not 30000ms)
+				await vi.advanceTimersByTimeAsync(4999);
+				expect(fetchMock).toHaveBeenCalledTimes(1);
+				await vi.advanceTimersByTimeAsync(1);
+				expect(fetchMock).toHaveBeenCalledTimes(2);
+
+				// Second retry defaults to 2000ms when Retry-After is missing
+				await vi.advanceTimersByTimeAsync(1999);
+				expect(fetchMock).toHaveBeenCalledTimes(2);
+				await vi.advanceTimersByTimeAsync(1);
+
+				const result = await promise;
+				expect(fetchMock).toHaveBeenCalledTimes(3);
+				expect(result.kind).toBe('hit');
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it('returns error after exhausting 2 retries on persistent 429', async () => {
+			vi.useFakeTimers();
+			try {
+				const fetchMock = vi.fn().mockImplementation(() =>
+					Promise.resolve({
+						ok: false,
+						status: 429,
+						headers: new Headers({ 'Retry-After': '1' }),
+						json: async () => ({ fallbackUrl: 'https://flights.google.com/retry' })
+					} as unknown as Response)
+				);
+				global.fetch = fetchMock;
+
+				const events: string[] = [];
+				const promise = fetchFlightForAirport(
+					'DEN',
+					'LAX',
+					'2025-08-14',
+					'2025-08-17',
+					false,
+					1,
+					(e) => events.push(e.kind),
+					ctx
+				);
+
+				await vi.advanceTimersByTimeAsync(2000);
+				const result = await promise;
+
+				expect(fetchMock).toHaveBeenCalledTimes(3);
+				expect(result).toEqual({
+					kind: 'error',
+					fallbackUrl: 'https://flights.google.com/retry'
+				});
+				expect(events).toEqual(['start', 'error']);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it('aborts during 429 Retry-After sleep without retrying or emitting error', async () => {
+			vi.useFakeTimers();
+			try {
+				const controller = new AbortController();
+				const fetchMock = vi.fn().mockResolvedValue({
+					ok: false,
+					status: 429,
+					headers: new Headers({ 'Retry-After': '5' }),
+					json: async () => ({})
+				} as unknown as Response);
+				global.fetch = fetchMock;
+
+				const events: string[] = [];
+				const promise = fetchFlightForAirport(
+					'DEN',
+					'LAX',
+					'2025-08-14',
+					'2025-08-17',
+					false,
+					1,
+					(e) => events.push(e.kind),
+					ctx,
+					undefined,
+					controller.signal
+				);
+
+				await vi.advanceTimersByTimeAsync(100);
+				controller.abort();
+				const result = await promise;
+
+				expect(fetchMock).toHaveBeenCalledTimes(1);
+				expect(result).toEqual({ kind: 'error', fallbackUrl: null });
+				expect(events).toEqual(['start']);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it('pre-aborted signal returns immediately without calling fetch or emitting events', async () => {
+			const controller = new AbortController();
+			controller.abort();
+			const fetchMock = vi.fn();
+			global.fetch = fetchMock;
+
+			const events: string[] = [];
+			const result = await fetchFlightForAirport(
+				'DEN',
+				'LAX',
+				'2025-08-14',
+				'2025-08-17',
+				false,
+				1,
+				(e) => events.push(e.kind),
+				ctx,
+				undefined,
+				controller.signal
+			);
+
+			expect(fetchMock).not.toHaveBeenCalled();
+			expect(events).toEqual([]);
+			expect(result).toEqual({ kind: 'error', fallbackUrl: null });
+		});
+	});
 });
 
 describe('searchFlightsForComp', () => {
@@ -1007,6 +1288,43 @@ describe('searchFlightsForComp — multi-day', () => {
 		expect(result.primary!.daysBefore).toBe(2);
 		expect(queriedDates.has('2026-05-29')).toBe(true);
 		expect(queriedDates.has('2026-05-28')).toBe(true);
+	});
+
+	it('Mode A (max=1) picks 2nd in-time fare on day-1 instead of needlessly widening', async () => {
+		const queriedDates = new Set<string>();
+		global.fetch = vi.fn().mockImplementation((url: string) => {
+			const parsed = new URL(url, 'http://localhost');
+			const departDate = parsed.searchParams.get('departDate')!;
+			const destination = parsed.searchParams.get('destination')!;
+			queriedDates.add(departDate);
+			const lateCheap = makeFlightResult({
+				origin: 'DEN',
+				destination,
+				price: 200,
+				arrivalTime: '2026-05-30T10:00:00'
+			});
+			const inTimeSecond = makeFlightResult({
+				origin: 'DEN',
+				destination,
+				price: 340,
+				arrivalTime: '2026-05-29T21:00:00'
+			});
+			return Promise.resolve(makeFetchResponse([lateCheap, inTimeSecond]));
+		});
+		const comp = makeEnrichedCompetition({
+			latitude_degrees: 45.6,
+			longitude_degrees: 12.2,
+			start_date: '2026-05-30',
+			end_date: '2026-05-31'
+		});
+
+		const result = await searchFlightsForComp(comp, ['DEN'], 1);
+
+		expect(result.primary).not.toBeNull();
+		expect(result.primary!.daysBefore).toBe(1);
+		expect(result.primary!.flight.price).toBe(340);
+		expect(queriedDates.size).toBe(1);
+		expect(queriedDates.has('2026-05-29')).toBe(true);
 	});
 
 	it('Case G2: max=1 widens for primary even when secondary already has in-time on day-1', async () => {
@@ -2194,5 +2512,148 @@ describe('fetchFlightsForCompetitions', () => {
 		);
 
 		expect(result.has('UnknownComp')).toBe(true);
+	});
+
+	it('caps concurrent competitions in flight at 5', async () => {
+		let inFlight = 0;
+		let maxInFlight = 0;
+		const resolvers: Array<() => void> = [];
+
+		global.fetch = vi.fn().mockImplementation(() => {
+			inFlight++;
+			if (inFlight > maxInFlight) maxInFlight = inFlight;
+			return new Promise<Response>((resolve) => {
+				resolvers.push(() => {
+					inFlight--;
+					const flight = makeFlightResult({ origin: 'DEN', destination: 'LAX', price: 199 });
+					resolve(makeFetchResponse([flight]));
+				});
+			});
+		});
+
+		// Use 1 airport per comp so each comp issues 1 fetch at a time and
+		// concurrency directly reflects active competitions.
+		const mockFn = findNearestAirports as ReturnType<typeof vi.fn>;
+		mockFn.mockReturnValue([
+			{
+				airport: {
+					iata: 'LAX',
+					name: 'LAX',
+					latitude: 33.94,
+					longitude: -118.41,
+					city: 'LA',
+					country: 'US'
+				},
+				distanceKm: 50
+			}
+		]);
+
+		const comps = Array.from({ length: 12 }, (_, i) =>
+			makeEnrichedCompetition({
+				id: `Comp${i}`,
+				latitude_degrees: 34 + i * 0.1,
+				longitude_degrees: -118
+			})
+		);
+		const distances = new Map(comps.map((c) => [c.id, 2000]));
+
+		const onUpdate = vi.fn();
+		const searchPromise = fetchFlightsForCompetitions(comps, ['DEN'], distances, 500, onUpdate);
+
+		// Drain batches until all 12 competitions complete.
+		while (resolvers.length > 0 || onUpdate.mock.calls.length < 12) {
+			await new Promise((r) => setTimeout(r, 0));
+			const batch = resolvers.splice(0, resolvers.length);
+			for (const done of batch) done();
+		}
+
+		const result = await searchPromise;
+		expect(result.size).toBe(12);
+		expect(maxInFlight).toBe(5);
+	});
+
+	it('AbortSignal cancels queued competitions and suppresses stale updates', async () => {
+		const mockFn = findNearestAirports as ReturnType<typeof vi.fn>;
+		mockFn.mockReturnValue([
+			{
+				airport: {
+					iata: 'LAX',
+					name: 'LAX',
+					latitude: 33.94,
+					longitude: -118.41,
+					city: 'LA',
+					country: 'US'
+				},
+				distanceKm: 50
+			}
+		]);
+
+		const controller = new AbortController();
+		const pending: Array<{ reject: (err: unknown) => void }> = [];
+
+		global.fetch = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+			return new Promise<Response>((_resolve, reject) => {
+				const entry = { reject };
+				pending.push(entry);
+				init?.signal?.addEventListener(
+					'abort',
+					() => reject(new DOMException('Aborted', 'AbortError')),
+					{ once: true }
+				);
+			});
+		});
+
+		const priorityComps = Array.from({ length: 10 }, (_, i) =>
+			makeEnrichedCompetition({
+				id: `Comp${i}`,
+				latitude_degrees: 34 + i * 0.1,
+				longitude_degrees: -118
+			})
+		);
+		const deferredComp = makeEnrichedCompetition({
+			id: 'DeferredClosed',
+			latitude_degrees: 36,
+			longitude_degrees: -118,
+			wcif: {
+				onTheSpotRegistration: false,
+				competitorLimit: 100,
+				competitorCount: 100,
+				registrationStatus: 'closed',
+				scheduleStartTime: null,
+				scheduleEndTime: null,
+				venueTimezone: null
+			}
+		});
+		const comps = [...priorityComps, deferredComp];
+		const distances = new Map(comps.map((c) => [c.id, 2000]));
+
+		const onUpdate = vi.fn();
+		const routeEvents: string[] = [];
+		const searchPromise = fetchFlightsForCompetitions(
+			comps,
+			['DEN'],
+			distances,
+			500,
+			onUpdate,
+			1,
+			undefined,
+			false,
+			(e) => routeEvents.push(e.kind),
+			controller.signal
+		);
+
+		// Wait for the initial pool of 5 workers to issue their fetches.
+		await new Promise((r) => setTimeout(r, 0));
+		expect(global.fetch).toHaveBeenCalledTimes(5);
+
+		controller.abort();
+		const result = await searchPromise;
+
+		// Remaining 5 priority comps and the deferred comp were never started.
+		expect(global.fetch).toHaveBeenCalledTimes(5);
+		expect(onUpdate).not.toHaveBeenCalled();
+		expect(result.size).toBe(0);
+		// Abort did not emit bogus 'error' route events.
+		expect(routeEvents).not.toContain('error');
 	});
 });

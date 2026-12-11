@@ -24,6 +24,7 @@
 	import { preferences, MAX_DISTANCE_KM } from '$lib/stores/preferences.svelte';
 	import { haversine, haversineMiles } from '$lib/utils/distance';
 	import { applyLocationFilters } from '$lib/utils/competition-filters';
+	import { untrack } from 'svelte';
 	import { SvelteSet, SvelteMap } from 'svelte/reactivity';
 
 	import { toYMD } from '$lib/utils/dates';
@@ -188,30 +189,40 @@
 	}
 
 	// Fetch flights for non-driveable competitions
-	let flightFetchKey = $state('');
+	let searchGeneration = $state(0);
 	let flightGeneration = 0;
+	let flightAbortController: AbortController | null = null;
 
-	// Trigger flight fetching when competitions, home airports, or max-days-before change.
-	// Gated on !wcifRetriesInFlight so WCIF status (for the closed-comp deferral) is
-	// known by the time we start searching. Effect declaration order puts the WCIF
-	// retry effect first, so it sets the flag true synchronously before this runs.
-	$effect(() => {
+	// Keyed via $derived so non-search changes (e.g. sortBy, unit, allowPartial,
+	// flights.set) produce the same string and don't tear down an active search.
+	// Gated on !loading and !wcifRetriesInFlight so WCIF status (for closed-comp
+	// deferral) is settled before probing flights.
+	const flightSearchKey = $derived.by(() => {
 		const prefs = preferences.current;
-		const additionalIatas = prefs.additionalHomeAirports.map((a) => a.iata).join(',');
+		if (loading || wcifRetriesInFlight || !prefs.homeAirport) return '';
 		// Scope flight search to comps the user can actually see — country/distance
 		// filters fully exclude comps from the UI, so probing flights for them
 		// (e.g. COS → Bogotá when the user picked North America only) wastes the
 		// queue and pollutes the live search feed.
 		const searchPool = locationFilteredCompetitions;
-		const key = `${searchPool.map((c) => c.id).join(',')}:${prefs.homeAirport}:${additionalIatas}:${prefs.maxDaysBeforeComp}:${prefs.skipClosedFlights}`;
-		if (
-			key !== flightFetchKey &&
-			searchPool.length > 0 &&
-			prefs.homeAirport &&
-			!wcifRetriesInFlight
-		) {
-			flightFetchKey = key;
-			const gen = ++flightGeneration;
+		if (searchPool.length === 0) return '';
+		const additionalIatas = prefs.additionalHomeAirports.map((a) => a.iata).join(',');
+		return `${searchGeneration}:${searchPool.map((c) => c.id).join(',')}:${prefs.homeAirport}:${additionalIatas}:${prefs.maxDaysBeforeComp}:${prefs.skipClosedFlights}`;
+	});
+
+	// Trigger flight fetching when flightSearchKey changes.
+	$effect(() => {
+		if (!flightSearchKey) return;
+		const controller = new AbortController();
+		flightAbortController = controller;
+		const gen = ++flightGeneration;
+
+		untrack(() => {
+			const prefs = preferences.current;
+			const homeAirport = prefs.homeAirport;
+			if (!homeAirport) return;
+			const searchPool = locationFilteredCompetitions;
+
 			// Snapshot current cost-sort order before loading begins
 			if (sortBy === 'cost') {
 				// eslint-disable-next-line svelte/prefer-svelte-reactivity -- built fully, assigned once, never mutated after
@@ -224,7 +235,7 @@
 			flightsLoading = true;
 			flightDayProgress.clear();
 			routeEvents = [];
-			const homeAirports = [prefs.homeAirport, ...prefs.additionalHomeAirports.map((a) => a.iata)];
+			const homeAirports = [homeAirport, ...prefs.additionalHomeAirports.map((a) => a.iata)];
 			fetchFlightsForCompetitions(
 				searchPool,
 				homeAirports,
@@ -236,7 +247,7 @@
 						for (const [k, v] of updated) flights.set(k, v);
 					}
 				},
-				preferences.current.maxDaysBeforeComp,
+				prefs.maxDaysBeforeComp,
 				(compId, daysCompleted, totalDays) => {
 					if (gen === flightGeneration) {
 						flightDayProgress.set(compId, { daysCompleted, totalDays });
@@ -248,7 +259,8 @@
 					const next = routeEvents.slice(-FEED_BUFFER + 1);
 					next.push({ id: ++routeEventCounter, event });
 					routeEvents = next;
-				}
+				},
+				controller.signal
 			).then(() => {
 				if (gen === flightGeneration) {
 					flightsLoading = false;
@@ -257,7 +269,14 @@
 					routeEvents = [];
 				}
 			});
-		}
+		});
+
+		return () => {
+			controller.abort();
+			if (flightAbortController === controller) {
+				flightAbortController = null;
+			}
+		};
 	});
 
 	// Permanent location filters (max distance + country allowlist) — applied
@@ -441,12 +460,17 @@
 			return;
 		}
 
+		flightAbortController?.abort();
+		flightAbortController = null;
+		flightGeneration++;
+		flightsLoading = false;
+		frozenCostOrder = null;
 		hasSearched = true;
 		loading = true;
 		error = null;
 		flights.clear();
 		flightDayProgress.clear();
-		flightFetchKey = '';
+		routeEvents = [];
 		// Invalidate any in-flight WCIF retry from the previous search so its late
 		// onUpdate callbacks can't clobber the new competitions array.
 		retryGeneration++;
@@ -466,6 +490,7 @@
 			}
 			const body = await res.json();
 			competitions = body.competitions;
+			searchGeneration++;
 			dataFetchedAt = body.fetchedAt ?? new Date().toISOString();
 			startDate = start;
 			endDate = end;
@@ -545,10 +570,16 @@
 	}
 
 	function goHome() {
+		flightAbortController?.abort();
+		flightAbortController = null;
+		flightGeneration++;
+		flightsLoading = false;
+		frozenCostOrder = null;
 		hasSearched = false;
 		competitions = [];
 		flights.clear();
-		flightFetchKey = '';
+		flightDayProgress.clear();
+		routeEvents = [];
 		if (typeof window !== 'undefined') {
 			history.replaceState(null, '', window.location.pathname);
 		}

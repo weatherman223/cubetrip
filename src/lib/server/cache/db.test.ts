@@ -5,7 +5,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 // We rely on that initialization and use unique keys per test to avoid interference.
 
 import Database from 'better-sqlite3';
-import { getCache, setCache, cleanExpired, initTable } from './db';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { getCache, setCache, cleanExpired, initTable, ensureAutoVacuum, dbMode } from './db';
 
 const BASE_TIME = 1_700_000_000_000; // fixed base for predictable Date.now()
 
@@ -122,6 +125,87 @@ describe('cache db', () => {
 
 		const result = getCache<string>(key);
 		expect(result).toBe('boundary-value');
+	});
+
+	it('opens cache db with incremental auto_vacuum (2)', () => {
+		expect(dbMode).toBe('file');
+		const dbPath = process.env.DB_PATH ?? 'data/cache.db';
+		const rawDb = new Database(dbPath);
+		try {
+			expect(rawDb.pragma('auto_vacuum', { simple: true })).toBe(2);
+		} finally {
+			rawDb.close();
+		}
+	});
+
+	it('cleanExpired runs cleanly with incremental vacuum when reclaiming expired entries', () => {
+		const prefix = 'db-test:vacuum:' + Date.now();
+		const largePayload = 'x'.repeat(2048);
+		for (let i = 0; i < 50; i++) {
+			setCache(`${prefix}:expired:${i}`, largePayload, 1_000);
+		}
+		setCache(`${prefix}:keep`, 'still-here', 60_000);
+
+		vi.advanceTimersByTime(2_000);
+		cleanExpired();
+		// Second call when nothing is expired should also succeed cleanly
+		cleanExpired();
+
+		expect(getCache(`${prefix}:expired:0`)).toBeNull();
+		expect(getCache<string>(`${prefix}:keep`)).toBe('still-here');
+
+		const dbPath = process.env.DB_PATH ?? 'data/cache.db';
+		const rawDb = new Database(dbPath);
+		try {
+			expect(rawDb.pragma('freelist_count', { simple: true })).toBe(0);
+		} finally {
+			rawDb.close();
+		}
+	});
+});
+
+describe('ensureAutoVacuum', () => {
+	it('enables INCREMENTAL (2) auto_vacuum on a fresh :memory: DB', () => {
+		const testDb = new Database(':memory:');
+		try {
+			initTable(testDb);
+			ensureAutoVacuum(testDb);
+			expect(testDb.pragma('auto_vacuum', { simple: true })).toBe(2);
+		} finally {
+			testDb.close();
+		}
+	});
+
+	it('migrates an existing DB with auto_vacuum = 0, reclaims freelist pages, and is idempotent', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'cache-db-test-'));
+		const tempDbPath = join(dir, 'legacy.db');
+		const testDb = new Database(tempDbPath);
+		try {
+			testDb.pragma('journal_mode = WAL');
+			initTable(testDb);
+
+			const insert = testDb.prepare(
+				'INSERT INTO cache (key, value, expires_at, version) VALUES (?, ?, ?, 1)'
+			);
+			for (let i = 0; i < 200; i++) {
+				insert.run(`k-${i}`, JSON.stringify('y'.repeat(500)), BASE_TIME + 60_000);
+			}
+			testDb.exec("DELETE FROM cache WHERE key < 'k-5'");
+
+			expect(testDb.pragma('auto_vacuum', { simple: true })).toBe(0);
+			expect(testDb.pragma('freelist_count', { simple: true }) as number).toBeGreaterThan(0);
+
+			ensureAutoVacuum(testDb);
+			expect(testDb.pragma('auto_vacuum', { simple: true })).toBe(2);
+			expect(testDb.pragma('freelist_count', { simple: true })).toBe(0);
+
+			// Calling again when already INCREMENTAL is a no-op
+			ensureAutoVacuum(testDb);
+			expect(testDb.pragma('auto_vacuum', { simple: true })).toBe(2);
+		} finally {
+			testDb.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });
 

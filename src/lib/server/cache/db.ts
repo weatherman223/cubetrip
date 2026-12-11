@@ -39,21 +39,34 @@ export function initTable(database: InstanceType<typeof Database>) {
 	database.exec('CREATE INDEX IF NOT EXISTS idx_cache_expires ON cache(expires_at)');
 }
 
+/**
+ * Ensure auto_vacuum is INCREMENTAL (2) and VACUUM once if migrating from NONE (0),
+ * so existing DBs reclaim freelist pages. Must be called outside any transaction.
+ */
+export function ensureAutoVacuum(database: InstanceType<typeof Database>): void {
+	if (database.pragma('auto_vacuum', { simple: true }) !== 2) {
+		database.pragma('auto_vacuum = INCREMENTAL');
+		database.exec('VACUUM');
+	}
+}
+
 try {
 	mkdirSync(DB_DIR, { recursive: true });
 	db = new Database(DB_PATH);
 	db.pragma('journal_mode = WAL');
 	db.pragma('busy_timeout = 5000');
 	initTable(db);
+	ensureAutoVacuum(db);
 } catch (err) {
 	dbMode = 'memory';
 	logger.error({ err, path: DB_PATH }, 'failed to open cache db, falling back to in-memory');
 	db = new Database(':memory:');
 	initTable(db);
+	ensureAutoVacuum(db);
 }
 
 // Clean expired entries hourly
-setInterval(() => cleanExpired(), 60 * 60 * 1000);
+setInterval(() => cleanExpired(), 60 * 60 * 1000).unref();
 
 const stmtGet = db.prepare('SELECT value, expires_at, version FROM cache WHERE key = ?');
 const stmtSet = db.prepare(
@@ -84,4 +97,5 @@ export function setCache<T>(key: string, value: T, ttlMs: number): void {
 
 export function cleanExpired(): void {
 	stmtClean.run(Date.now());
+	db.pragma('incremental_vacuum(100)');
 }

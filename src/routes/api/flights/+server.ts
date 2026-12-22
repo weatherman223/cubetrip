@@ -6,7 +6,7 @@ import { withCoalesce } from '$lib/server/cache/coalesce';
 import type { FlightResult, FlightSearchResult, FlightSegmentRef } from '$lib/server/flights/types';
 import { encodeFlightSearch, buildFlightsUrl } from '$lib/server/flights/protobuf-encoder';
 import { QueueFullError } from '$lib/server/flights/request-queue';
-import { parseSegmentsParam } from '$lib/utils/flight-segments';
+import { parseSegmentsParam, serializeSegmentsParam } from '$lib/utils/flight-segments';
 import { isValidDate } from '$lib/utils/validation';
 import { logger } from '$lib/server/logger';
 import { apiError } from '$lib/server/api-errors';
@@ -154,7 +154,7 @@ export const GET: RequestHandler = async ({ url }) => {
 	const retSegment = returnDate ?? 'oneway';
 	const currSuffix = currency === 'USD' ? '' : ':' + currency;
 	const keySuffix = isPairedReturn
-		? `rtret:${destination}:${origin}:${outboundDepartDate}:${departDate}:${outboundSegments!.map((s) => `${s.airline}${s.flightNumber}`).join('-')}${currSuffix}`
+		? `rtret:${destination}:${origin}:${outboundDepartDate}:${departDate}:${serializeSegmentsParam(outboundSegments!)}${currSuffix}`
 		: `${origin}:${destination}:${departDate}:${retSegment}${currSuffix}`;
 
 	// Check positive cache

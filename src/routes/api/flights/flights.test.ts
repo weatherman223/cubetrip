@@ -489,7 +489,7 @@ describe('GET /api/flights', () => {
 		);
 		expect(response.status).toBe(200);
 		expect(withCoalesce).toHaveBeenCalledWith(
-			'flights:rtret:COS:DAY:2025-08-01:2025-08-05:UA4642-UA1234',
+			'flights:rtret:COS:DAY:2025-08-01:2025-08-05:COS.DEN.2025-08-01.UA.4642,DEN.DAY.2025-08-01.UA.1234',
 			expect.any(Function)
 		);
 		expect(flightProvider.searchFlights).toHaveBeenCalledWith(
@@ -516,6 +516,33 @@ describe('GET /api/flights', () => {
 				selectedReturnSegments: retSeg
 			}
 		);
+	});
+
+	it('never shares a paired-return cache entry between different outbound legs', async () => {
+		vi.mocked(flightProvider.searchFlights).mockResolvedValue({
+			flights: [],
+			fetchedAt: '2025-07-01T00:00:00Z'
+		});
+		// Same airlines and flight numbers throughout; only an airport or date differs.
+		const variants = [
+			'COS.DEN.2025-08-01.UA.4642,DEN.DAY.2025-08-01.UA.1234',
+			'COS.ORD.2025-08-01.UA.4642,ORD.DAY.2025-08-01.UA.1234',
+			'COS.DEN.2025-08-01.UA.4642,DEN.DAY.2025-08-02.UA.1234'
+		];
+		vi.mocked(withCoalesce).mockClear();
+		for (const outboundSegments of variants) {
+			await GET(
+				event({
+					origin: 'DAY',
+					destination: 'COS',
+					departDate: '2025-08-05',
+					outboundDepartDate: '2025-08-01',
+					outboundSegments
+				})
+			);
+		}
+		const keys = vi.mocked(withCoalesce).mock.calls.map(([key]) => key);
+		expect(new Set(keys).size).toBe(variants.length);
 	});
 
 	it('returns 400 for invalid outboundSegments cases', async () => {

@@ -1,4 +1,4 @@
-export const PREFS_SCHEMA_VERSION = 4;
+export const PREFS_SCHEMA_VERSION = 6;
 
 export const SUPPORTED_CURRENCIES = ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY'] as const;
 export type SupportedCurrency = (typeof SUPPORTED_CURRENCIES)[number];
@@ -74,6 +74,20 @@ const prefsMigrations: PrefsMigration[] = [
 		}
 		data.arrivalBufferMinutes = clampBufferMinutes(data.arrivalBufferMinutes, 90);
 		data.departureBufferMinutes = clampBufferMinutes(data.departureBufferMinutes, 120);
+		return data;
+	},
+	// v4 -> v5: Introduce allowSameDayArrival (off by default).
+	(data) => {
+		if (typeof data.allowSameDayArrival !== 'boolean') {
+			data.allowSameDayArrival = false;
+		}
+		return data;
+	},
+	// v5 -> v6: Introduce hideWaitlist (off by default).
+	(data) => {
+		if (typeof data.hideWaitlist !== 'boolean') {
+			data.hideWaitlist = false;
+		}
 		return data;
 	}
 ];

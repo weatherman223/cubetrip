@@ -1,7 +1,7 @@
 <script lang="ts">
 	import type { EnrichedCompetition } from '$lib/server/wca/types';
 	import type { FlightResult } from '$lib/server/flights/types';
-	import type { AirportFlight, CompFlightData } from '$lib/types';
+	import type { AirportFlight, CompFlightData, FailedAirportProbe } from '$lib/types';
 	import CompetitionCard from './CompetitionCard.svelte';
 	import StatusMessage from './StatusMessage.svelte';
 	import { isFlightLate } from '$lib/utils/flight-search';
@@ -34,6 +34,7 @@
 		flightDayProgress = new Map(),
 		dataFetchedAt = null,
 		onRefresh = null,
+		onRetryFailedAirports = null,
 		refreshStatuses = new Map(),
 		emptyMessage = null,
 		currency = 'USD',
@@ -62,6 +63,7 @@
 		flightDayProgress?: Map<string, { daysCompleted: number; totalDays: number }>;
 		dataFetchedAt?: string | null;
 		onRefresh?: ((compId: string) => void) | null;
+		onRetryFailedAirports?: ((compId: string, probes?: FailedAirportProbe[]) => void) | null;
 		refreshStatuses?: Map<string, 'wcif' | 'flights' | 'done' | 'partial' | 'error'>;
 		/** Override for the zero-results copy — e.g. when filters (not the date
 		 * range) are what emptied the list. */
@@ -135,8 +137,10 @@
 				flightDayProgress={dayProgress}
 				hasConflict={conflict}
 				nearestAirportIata={flightData?.nearestAirportIata ?? null}
+				failedAirports={flightData?.failedAirports ?? []}
 				{dataFetchedAt}
 				{onRefresh}
+				{onRetryFailedAirports}
 				refreshStatus={refreshStatuses.get(competition.id) ?? null}
 				{currency}
 				{missedEvents}

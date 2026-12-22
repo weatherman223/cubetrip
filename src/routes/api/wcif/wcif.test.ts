@@ -4,7 +4,8 @@ import { makeEvent } from '$lib/test-utils/fixtures';
 vi.mock('@sveltejs/kit', () => ({
 	json: (body: unknown, init?: ResponseInit) => {
 		const status = init?.status ?? 200;
-		return new Response(JSON.stringify(body), { status });
+		const headers = new Headers(init?.headers);
+		return new Response(JSON.stringify(body), { status, headers });
 	}
 }));
 
@@ -13,9 +14,11 @@ vi.mock('$app/environment', () => ({ dev: false }));
 vi.mock('$lib/server/wca', () => {
 	class WCAApiError extends Error {
 		status: number;
-		constructor(status: number, msg: string) {
+		retryAfterSeconds?: number;
+		constructor(status: number, msg: string, retryAfterSeconds?: number) {
 			super(msg);
 			this.status = status;
+			this.retryAfterSeconds = retryAfterSeconds;
 			this.name = 'WCAApiError';
 		}
 	}
@@ -33,7 +36,10 @@ vi.mock('$lib/server/cache', () => {
 		setCache: vi.fn((key: string, value: unknown) => {
 			store.set(key, value);
 		}),
-		TTL: { WCIF_FAILURE: 5 * 60 * 1000 },
+		deleteCache: vi.fn((key: string) => {
+			store.delete(key);
+		}),
+		TTL: { WCIF_FAILURE: 60 * 1000 },
 		__cacheStore: store
 	};
 });
@@ -65,6 +71,7 @@ describe('GET /api/wcif/:id', () => {
 		store.clear();
 		vi.mocked(cacheModule.getCache).mockClear();
 		vi.mocked(cacheModule.setCache).mockClear();
+		vi.mocked(cacheModule.deleteCache).mockClear();
 	});
 
 	it('returns 400 for ID with special characters', async () => {
@@ -137,15 +144,35 @@ describe('GET /api/wcif/:id', () => {
 		expect(vi.mocked(fetchWCIF)).not.toHaveBeenCalled();
 	});
 
-	it('returns wcif data on success', async () => {
+	it('returns wcif data on success and clears stale failKey', async () => {
 		const wcif = makeWCIF();
+		const store = (cacheModule as unknown as { __cacheStore: Map<string, unknown> }).__cacheStore;
+		store.set('wcif:fail:TestComp2025', true);
 		vi.mocked(fetchWCIF).mockResolvedValue(wcif as any);
 
-		const response = await GET(event({ id: 'TestComp2025' }));
+		const response = await GET(event({ id: 'TestComp2025' }, { nocache: '1' }));
 		expect(response.status).toBe(200);
 		const body = await response.json();
 		expect(body.wcif).toEqual(wcif);
 		expect(body.wcif.id).toBe('TestComp2025');
 		expect(body.wcif.name).toBe('Test Competition 2025');
+		expect(store.has('wcif:fail:TestComp2025')).toBe(false);
+	});
+
+	it('returns 429 with Retry-After when WCA rate limits and does NOT populate failKey', async () => {
+		const store = (cacheModule as unknown as { __cacheStore: Map<string, unknown> }).__cacheStore;
+		vi.mocked(fetchWCIF).mockRejectedValueOnce(new WCAApiError(429, 'rate limited'));
+
+		const response = await GET(event({ id: 'TestComp2025' }));
+		expect(response.status).toBe(429);
+		expect(response.headers.get('Retry-After')).toBe('15');
+		const body = await response.json();
+		expect(body.code).toBe('RATE_LIMITED');
+		expect(store.has('wcif:fail:TestComp2025')).toBe(false);
+
+		vi.mocked(fetchWCIF).mockRejectedValueOnce(new WCAApiError(429, 'rate limited', 42));
+		const withCustomHeader = await GET(event({ id: 'TestComp2025' }));
+		expect(withCustomHeader.status).toBe(429);
+		expect(withCustomHeader.headers.get('Retry-After')).toBe('42');
 	});
 });

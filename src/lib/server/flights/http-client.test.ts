@@ -1,13 +1,23 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-function mockResponse(status: number, body = '', statusText = 'OK'): Response {
+function mockResponse(status: number, body = '', statusText = 'OK', url = ''): Response {
 	return {
 		ok: status >= 200 && status < 300,
 		status,
 		statusText,
+		url,
 		text: vi.fn().mockResolvedValue(body)
 	} as unknown as Response;
 }
+
+// Google's intermittent interstitial: HTTP 200, but redirected to /sgsync.
+const verificationPage = () =>
+	mockResponse(
+		200,
+		'<title>Verifying...</title>',
+		'OK',
+		'https://www.google.com/sgsync?url=https%3A%2F%2Fwww.google.com%2Ftravel%2Fflights'
+	);
 
 describe('fetchFlightPage', () => {
 	beforeEach(() => {
@@ -134,6 +144,54 @@ describe('fetchFlightPage', () => {
 		const result = await promise;
 		expect(result).toBe('<html>after-timeout</html>');
 		expect(global.fetch).toHaveBeenCalledTimes(2);
+	});
+
+	it('verification page is retried with the same User-Agent until the real page loads', async () => {
+		const fetchMock = global.fetch as ReturnType<typeof vi.fn>;
+		fetchMock
+			.mockResolvedValueOnce(verificationPage())
+			.mockResolvedValueOnce(verificationPage())
+			.mockResolvedValueOnce(mockResponse(200, '<html>flights</html>'));
+
+		const { fetchFlightPage } = await import('./http-client');
+		const promise = fetchFlightPage('test-tfs');
+
+		await vi.advanceTimersByTimeAsync(1499);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		await vi.advanceTimersByTimeAsync(10000);
+
+		expect(await promise).toBe('<html>flights</html>');
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+		const agents = fetchMock.mock.calls.map(([, init]) => init.headers['User-Agent']);
+		expect(new Set(agents).size).toBe(1);
+	});
+
+	it('persistent verification page throws after a bounded number of retries', async () => {
+		(global.fetch as ReturnType<typeof vi.fn>).mockImplementation(async () => verificationPage());
+
+		const { fetchFlightPage } = await import('./http-client');
+		const resultPromise = fetchFlightPage('test-tfs').then(
+			() => {
+				throw new Error('should have thrown');
+			},
+			(err: Error) => err
+		);
+
+		await vi.advanceTimersByTimeAsync(60000);
+		const err = await resultPromise;
+		expect(err.message).toContain('verification page');
+		// 1 initial + 3 retries; must not be multiplied by the HTTP-error retry loop.
+		expect(global.fetch).toHaveBeenCalledTimes(4);
+	});
+
+	it('other 200 pages without flight data are returned as-is, not retried', async () => {
+		(global.fetch as ReturnType<typeof vi.fn>).mockResolvedValue(
+			mockResponse(200, '<html>consent</html>', 'OK', 'https://consent.google.com/ml')
+		);
+
+		const { fetchFlightPage } = await import('./http-client');
+		expect(await fetchFlightPage('test-tfs')).toBe('<html>consent</html>');
+		expect(global.fetch).toHaveBeenCalledTimes(1);
 	});
 
 	it('backoff: second wait is longer than first', async () => {

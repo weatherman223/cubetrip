@@ -1,4 +1,4 @@
-import type { FlightResult } from './types';
+import type { FlightResult, FlightSegmentRef } from './types';
 
 // Hoisted regex constants for combineDateAndTime
 const TIME_12H_RE = /(\d{1,2}):(\d{2})\s*(AM|PM)/i;
@@ -154,6 +154,7 @@ const SEG_ARRIVAL_TIME = 10; // segment → arrival time string
 const SEG_DURATION = 11; // segment → duration in minutes
 const SEG_DEPART_DATE = 20; // segment → departure date string
 const SEG_ARRIVAL_DATE = 21; // segment → arrival date string
+const SEG_CARRIER_INFO = 22; // segment → [airlineCode, flightNumber, null, airlineName]
 function buildAirlineMap(payload: Payload): Map<string, string> {
 	const map = new Map<string, string>();
 	try {
@@ -263,10 +264,41 @@ function parseOneFlight(
 	const arrivalDate = normalizeDate(lastSeg[SEG_ARRIVAL_DATE]);
 
 	let totalDuration = 0;
+	const parsedSegments: FlightSegmentRef[] = [];
+	let allSegmentsComplete = true;
+
 	for (const seg of segments) {
 		const dur = seg[SEG_DURATION];
 		if (typeof dur === 'number') {
 			totalDuration += dur;
+		}
+		const segFrom = String(seg[SEG_ORIGIN] ?? '')
+			.trim()
+			.toUpperCase();
+		const segTo = String(seg[SEG_DESTINATION] ?? '')
+			.trim()
+			.toUpperCase();
+		const segDate = normalizeDate(seg[SEG_DEPART_DATE]);
+		const carrierInfo = seg[SEG_CARRIER_INFO];
+		const segAirline =
+			Array.isArray(carrierInfo) && carrierInfo[0] != null
+				? String(carrierInfo[0]).trim().toUpperCase()
+				: '';
+		const segFlightNum =
+			Array.isArray(carrierInfo) && carrierInfo[1] != null
+				? String(carrierInfo[1]).trim().toUpperCase()
+				: '';
+
+		if (segFrom && segTo && DATE_ISO_RE.test(segDate) && segAirline && segFlightNum) {
+			parsedSegments.push({
+				from: segFrom,
+				to: segTo,
+				date: segDate,
+				airline: segAirline,
+				flightNumber: segFlightNum
+			});
+		} else {
+			allSegmentsComplete = false;
 		}
 	}
 
@@ -279,7 +311,8 @@ function parseOneFlight(
 		duration: totalDuration,
 		stops: segments.length - 1,
 		origin,
-		destination
+		destination,
+		...(allSegmentsComplete && parsedSegments.length > 0 ? { segments: parsedSegments } : {})
 	};
 }
 

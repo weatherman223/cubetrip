@@ -3,13 +3,15 @@ import { getCache, setCache, TTL } from '$lib/server/cache';
 import { withCoalesce } from '$lib/server/cache/coalesce';
 import { delay } from '$lib/utils/delay';
 import { logger } from '$lib/server/logger';
+import { wcaBudget, WCA_DETAIL_LIMIT, WCA_LIST_LIMIT, WCA_WINDOW_MS } from './request-budget';
 
 const WCA_API_BASE = 'https://www.worldcubeassociation.org/api/v0';
 
 export class WCAApiError extends Error {
 	constructor(
 		public readonly status: number,
-		message: string
+		message: string,
+		public readonly retryAfterSeconds?: number
 	) {
 		super(message);
 		this.name = 'WCAApiError';
@@ -34,15 +36,75 @@ export function parseLinkHeader(header: string | null): Record<string, string> {
 
 const MAX_RETRIES = 3;
 const RETRY_BASE_MS = 1000;
+const MAX_SERVER_WAIT_SEC = 5;
+const MAX_RETRY_AFTER_SEC = 60;
+const WCA_MAX_CONCURRENT = 4;
+const WCA_MIN_SPACING_MS = 200;
 
-async function wcaFetch<T>(url: string): Promise<{ data: T; links: Record<string, string> }> {
+let wcaActive = 0;
+let wcaNextSlot = 0;
+const wcaWaiters: Array<() => void> = [];
+
+async function withWcaLimit<T>(fn: () => Promise<T>): Promise<T> {
+	while (wcaActive >= WCA_MAX_CONCURRENT) {
+		await new Promise<void>((resolve) => wcaWaiters.push(resolve));
+	}
+	wcaActive++;
+	try {
+		const now = Date.now();
+		if (wcaNextSlot - now > 60_000) wcaNextSlot = now; // guard against test clock jumps
+		const slotTime = Math.max(now, wcaNextSlot);
+		wcaNextSlot = slotTime + WCA_MIN_SPACING_MS;
+		const waitMs = slotTime - now;
+		if (waitMs > 0) {
+			await delay(waitMs);
+		}
+		return await fn();
+	} finally {
+		wcaActive--;
+		const next = wcaWaiters.shift();
+		if (next) next();
+	}
+}
+
+function parseRetryAfterSeconds(header: string | null): number | null {
+	if (!header) return null;
+	const trimmed = header.trim();
+	const seconds = Number(trimmed);
+	if (Number.isFinite(seconds) && seconds >= 0) {
+		return Math.min(MAX_RETRY_AFTER_SEC, Math.max(1, Math.ceil(seconds)));
+	}
+	const dateMs = Date.parse(trimmed);
+	if (Number.isFinite(dateMs)) {
+		const diffSec = Math.ceil((dateMs - Date.now()) / 1000);
+		return Math.min(MAX_RETRY_AFTER_SEC, Math.max(1, diffSec));
+	}
+	return null;
+}
+
+async function wcaFetch<T>(
+	url: string,
+	budgetLimit: number
+): Promise<{ data: T; links: Record<string, string> }> {
 	let lastError: WCAApiError | null = null;
+	let nextBackoffMs = 0;
 
 	for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
 		if (attempt > 0) {
-			const backoff = RETRY_BASE_MS * 2 ** (attempt - 1);
-			logger.warn({ attempt, maxRetries: MAX_RETRIES, url, backoff }, 'WCA API retry');
-			await delay(backoff);
+			logger.warn(
+				{ attempt, maxRetries: MAX_RETRIES, url, backoff: nextBackoffMs },
+				'WCA API retry'
+			);
+			await delay(nextBackoffMs);
+		}
+
+		const budgetWaitMs = wcaBudget.tryClaim(budgetLimit);
+		if (budgetWaitMs > 0) {
+			throw new WCAApiError(
+				429,
+				`WCA API request budget used up (${url})`,
+				Math.ceil(budgetWaitMs / 1000)
+			);
 		}
 
 		const res = await fetch(url, {
@@ -56,13 +118,31 @@ async function wcaFetch<T>(url: string): Promise<{ data: T; links: Record<string
 			return { data, links };
 		}
 
+		// WCA sends no Retry-After; its limit can take the full window to clear.
+		const retryAfterSec =
+			res.status === 429
+				? (parseRetryAfterSeconds(res.headers.get('Retry-After')) ?? WCA_WINDOW_MS / 1000)
+				: null;
 		lastError = new WCAApiError(
 			res.status,
-			`WCA API error: ${res.status} ${res.statusText} (${url})`
+			`WCA API error: ${res.status} ${res.statusText} (${url})`,
+			retryAfterSec ?? undefined
 		);
 
-		// Only retry on 5xx server errors
-		if (res.status < 500) break;
+		// Retry on 429 (unless Retry-After > 5s, in which case let the client pause cleanly)
+		// and 5xx server errors; break immediately on other 4xx.
+		if (res.status < 500 && res.status !== 429) break;
+		if (retryAfterSec !== null && retryAfterSec > MAX_SERVER_WAIT_SEC) {
+			logger.warn({ url, retryAfterSec }, 'WCA API rate limit reached, pausing requests');
+			wcaBudget.block(retryAfterSec * 1000);
+			break;
+		}
+
+		const defaultBackoff = RETRY_BASE_MS * 2 ** attempt;
+		nextBackoffMs =
+			res.status === 429 && retryAfterSec !== null
+				? Math.min(MAX_SERVER_WAIT_SEC * 1000, retryAfterSec * 1000)
+				: defaultBackoff;
 	}
 
 	throw lastError!;
@@ -93,8 +173,9 @@ export async function fetchCompetitions(params: {
 				logger.warn({ maxPages: MAX_PAGES }, 'WCA pagination cap reached, truncating');
 				break;
 			}
-			const result: { data: WCACompetition[]; links: Record<string, string> } =
-				await wcaFetch<WCACompetition[]>(nextUrl);
+			const result: { data: WCACompetition[]; links: Record<string, string> } = await wcaFetch<
+				WCACompetition[]
+			>(nextUrl, WCA_LIST_LIMIT);
 			all.push(...result.data);
 			const next = result.links.next;
 			if (next && !next.startsWith(WCA_API_BASE)) {
@@ -119,25 +200,28 @@ export async function fetchWCIF(id: string, skipCache = false): Promise<WCIFPubl
 		if (cached) return cached;
 	}
 
-	return withCoalesce(skipCache ? `wcif-fresh:${id}` : cacheKey, async () => {
-		const { data } = await wcaFetch<Record<string, unknown>>(
-			`${WCA_API_BASE}/competitions/${encodeURIComponent(id)}/wcif/public`
-		);
-		const persons = data.persons as Array<{ registration?: { status?: string } }> | undefined;
-		const competitorCount = persons
-			? persons.filter((p) => p.registration?.status === 'accepted').length
-			: 0;
+	return withCoalesce(skipCache ? `wcif-fresh:${id}` : cacheKey, () =>
+		withWcaLimit(async () => {
+			const { data } = await wcaFetch<Record<string, unknown>>(
+				`${WCA_API_BASE}/competitions/${encodeURIComponent(id)}/wcif/public`,
+				WCA_DETAIL_LIMIT
+			);
+			const persons = data.persons as Array<{ registration?: { status?: string } }> | undefined;
+			const competitorCount = persons
+				? persons.filter((p) => p.registration?.status === 'accepted').length
+				: 0;
 
-		const result: WCIFPublicData = {
-			id: data.id as string,
-			name: data.name as string,
-			competitorLimit: (data.competitorLimit as number | null) ?? null,
-			competitorCount,
-			registrationInfo: data.registrationInfo as WCIFPublicData['registrationInfo'],
-			schedule: data.schedule as WCIFPublicData['schedule']
-		};
+			const result: WCIFPublicData = {
+				id: data.id as string,
+				name: data.name as string,
+				competitorLimit: (data.competitorLimit as number | null) ?? null,
+				competitorCount,
+				registrationInfo: data.registrationInfo as WCIFPublicData['registrationInfo'],
+				schedule: data.schedule as WCIFPublicData['schedule']
+			};
 
-		setCache(cacheKey, result, TTL.WCIF);
-		return result;
-	});
+			setCache(cacheKey, result, TTL.WCIF);
+			return result;
+		})
+	);
 }

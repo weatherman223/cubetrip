@@ -33,8 +33,17 @@ Passenger.add('INFANT_IN_SEAT', 3);
 Passenger.add('INFANT_ON_LAP', 4);
 root.add(Passenger);
 
+const SelectedFlight = new Type('SelectedFlight');
+SelectedFlight.add(new Field('from', 1, 'string'));
+SelectedFlight.add(new Field('date', 2, 'string'));
+SelectedFlight.add(new Field('to', 3, 'string'));
+SelectedFlight.add(new Field('airline', 5, 'string'));
+SelectedFlight.add(new Field('flightNumber', 6, 'string'));
+root.add(SelectedFlight);
+
 const FlightData = new Type('FlightData');
 FlightData.add(new Field('date', 2, 'string'));
+FlightData.add(new Field('selected', 4, 'SelectedFlight', 'repeated'));
 FlightData.add(new Field('maxStops', 5, 'int32', 'optional'));
 FlightData.add(new Field('airlines', 6, 'string', 'repeated'));
 FlightData.add(new Field('fromAirport', 13, 'Airport'));
@@ -53,6 +62,13 @@ function decode(base64: string) {
 	return Info.decode(buffer) as unknown as {
 		data: Array<{
 			date: string;
+			selected?: Array<{
+				from: string;
+				date: string;
+				to: string;
+				airline: string;
+				flightNumber: string;
+			}>;
 			maxStops?: number;
 			fromAirport: { airport: string };
 			toAirport: { airport: string };
@@ -142,6 +158,43 @@ describe('encodeFlightSearch', () => {
 		const decoded = decode(encodeFlightSearch('DEN', 'LAX', '2025-08-01', '2025-08-05'));
 		expect(Object.prototype.hasOwnProperty.call(decoded.data[0], 'maxStops')).toBe(false);
 		expect(Object.prototype.hasOwnProperty.call(decoded.data[1], 'maxStops')).toBe(false);
+	});
+
+	it('encodes selectedOutboundSegments on Leg 0 and omits maxStops on selected leg while keeping it on Leg 1', () => {
+		const selectedOutboundSegments = [
+			{ from: 'COS', to: 'DEN', date: '2026-12-19', airline: 'UA', flightNumber: '4642' },
+			{ from: 'DEN', to: 'DAY', date: '2026-12-19', airline: 'UA', flightNumber: '1234' }
+		];
+		const decoded = decode(
+			encodeFlightSearch('COS', 'DAY', '2026-12-19', '2026-12-21', {
+				maxStops: 0,
+				selectedOutboundSegments
+			})
+		);
+		expect(decoded.trip).toBe(1);
+		expect(decoded.data[0].selected).toHaveLength(2);
+		expect(decoded.data[0].selected?.[0]).toMatchObject(selectedOutboundSegments[0]);
+		expect(decoded.data[0].selected?.[1]).toMatchObject(selectedOutboundSegments[1]);
+		expect(Object.prototype.hasOwnProperty.call(decoded.data[0], 'maxStops')).toBe(false);
+		expect(decoded.data[1].maxStops).toBe(0);
+	});
+
+	it('encodes selectedReturnSegments on Leg 1 alongside selectedOutboundSegments', () => {
+		const selectedOutboundSegments = [
+			{ from: 'COS', to: 'DEN', date: '2026-12-19', airline: 'UA', flightNumber: '4642' }
+		];
+		const selectedReturnSegments = [
+			{ from: 'DEN', to: 'COS', date: '2026-12-21', airline: 'UA', flightNumber: '5555' }
+		];
+		const decoded = decode(
+			encodeFlightSearch('COS', 'DEN', '2026-12-19', '2026-12-21', {
+				selectedOutboundSegments,
+				selectedReturnSegments
+			})
+		);
+		expect(decoded.data[0].selected).toHaveLength(1);
+		expect(decoded.data[1].selected).toHaveLength(1);
+		expect(decoded.data[1].selected?.[0]).toMatchObject(selectedReturnSegments[0]);
 	});
 });
 

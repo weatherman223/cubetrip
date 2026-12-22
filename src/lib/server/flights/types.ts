@@ -1,3 +1,11 @@
+export interface FlightSegmentRef {
+	from: string;
+	to: string;
+	date: string;
+	airline: string;
+	flightNumber: string;
+}
+
 export interface FlightResult {
 	price: number;
 	/** Price currency ISO-4217 code (e.g., "USD", "EUR", "JPY"). */
@@ -9,11 +17,17 @@ export interface FlightResult {
 	stops: number;
 	origin: string;
 	destination: string;
+	segments?: FlightSegmentRef[];
+	bookingUrl?: string;
 }
 
 export interface FlightSearchResult {
 	flights: FlightResult[];
 	fetchedAt: string;
+}
+
+export interface FlightSearchRequestOptions {
+	selectedOutboundSegments?: FlightSegmentRef[];
 }
 
 export interface FlightProvider {
@@ -22,6 +36,7 @@ export interface FlightProvider {
 		destination: string,
 		departDate: string,
 		returnDate?: string,
-		currency?: string
+		currency?: string,
+		options?: FlightSearchRequestOptions
 	): Promise<FlightSearchResult>;
 }

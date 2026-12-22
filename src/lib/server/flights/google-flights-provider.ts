@@ -1,4 +1,4 @@
-import type { FlightProvider, FlightSearchResult } from './types';
+import type { FlightProvider, FlightSearchRequestOptions, FlightSearchResult } from './types';
 import { encodeFlightSearch } from './protobuf-encoder';
 import { fetchFlightPage } from './http-client';
 import { parseFlightResponse } from './response-parser';
@@ -11,14 +11,22 @@ export class GoogleFlightsProtobufProvider implements FlightProvider {
 		destination: string,
 		departDate: string,
 		returnDate?: string,
-		currency = 'USD'
+		currency = 'USD',
+		options?: FlightSearchRequestOptions
 	): Promise<FlightSearchResult> {
 		try {
-			const tfs = encodeFlightSearch(origin, destination, departDate, returnDate);
+			const tfs = options?.selectedOutboundSegments?.length
+				? encodeFlightSearch(origin, destination, departDate, returnDate, {
+						selectedOutboundSegments: options.selectedOutboundSegments
+					})
+				: encodeFlightSearch(origin, destination, departDate, returnDate);
 
-			// Only the HTTP fetch goes through the queue — encoding and parsing are instant
-			const html = await flightQueue.enqueue(() => fetchFlightPage(tfs, currency));
-			const flights = parseFlightResponse(html, currency);
+			// Run both HTTP fetch and parse inside enqueue so HTTP 200 bot-check /
+			// throttling pages (FlightParseError) trigger RequestQueue backoff.
+			const flights = await flightQueue.enqueue(async () => {
+				const html = await fetchFlightPage(tfs, currency);
+				return parseFlightResponse(html, currency);
+			});
 
 			flights.sort((a, b) => a.price - b.price);
 

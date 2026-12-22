@@ -17,6 +17,13 @@ export interface AirportFlight {
 	daysBefore: number;
 }
 
+export interface FailedAirportProbe {
+	origin: string;
+	destination: string;
+	fallbackUrl: string | null;
+	daysBefore?: number[];
+}
+
 export interface CompFlightData {
 	/** Flight from the nearest airport to the competition with availability */
 	primary: AirportFlight | null;
@@ -27,8 +34,16 @@ export interface CompFlightData {
 	fallbackUrl: string | null;
 	/** Nearest airport IATA when primary flight uses a farther fallback airport */
 	nearestAirportIata?: string;
+	/** Routes that errored during search (so user can manually refresh) */
+	failedAirports?: FailedAirportProbe[];
 	itineraries?: AirportFlight[];
 	returnDateUsed?: string;
 	returnItineraries?: FlightResult[];
+	returnRoute?: { origin: string; destination: string } | null;
+	returnOutboundKey?: string | null;
+	returnPricingMode?: 'round-trip-total' | 'one-way' | null;
+	returnFallbackUrl?: string | null;
+	returnRoundTripUrl?: string | null;
+	returnError?: string | null;
 	currency?: string;
 }

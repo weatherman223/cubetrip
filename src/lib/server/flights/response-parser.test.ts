@@ -266,4 +266,50 @@ describe('parseFlightResponse', () => {
 		// must not treat the escaped quote as a string terminator.
 		expect(parseFlightResponse(buildDs1Html('a "quoted]" note'))).toHaveLength(1);
 	});
+
+	it('omits segments when carrier/flight number metadata (segment[22]) is absent', () => {
+		const flights = parseFlightResponse(buildDs1Html());
+		expect(flights[0].segments).toBeUndefined();
+	});
+
+	it('extracts per-segment flight numbers from segment[22] for multi-stop itineraries', () => {
+		const seg1: unknown[] = [];
+		seg1[3] = 'COS';
+		seg1[6] = 'DEN';
+		seg1[8] = [15, 12];
+		seg1[10] = [16, 5];
+		seg1[11] = 53;
+		seg1[20] = [2026, 12, 19];
+		seg1[21] = [2026, 12, 19];
+		seg1[22] = ['UA', '4642', null, 'United'];
+
+		const seg2: unknown[] = [];
+		seg2[3] = 'DEN';
+		seg2[6] = 'DAY';
+		seg2[8] = [17, 43];
+		seg2[10] = [22, 39];
+		seg2[11] = 176;
+		seg2[20] = [2026, 12, 19];
+		seg2[21] = [2026, 12, 19];
+		seg2[22] = ['UA', 1234, null, 'United'];
+
+		const k: unknown[] = [];
+		k[0] = [];
+		(k[0] as unknown[])[1] = ['UA'];
+		(k[0] as unknown[])[2] = [seg1, seg2];
+		k[1] = [[null, 589]];
+
+		const payload: unknown[] = [];
+		payload[2] = [[k]];
+		payload[3] = [[]];
+		payload[7] = [null, [null, [['UA', 'United']]]];
+
+		const html = `<script class="ds:1">AF_initDataCallback({data:${JSON.stringify(payload)}, sideChannel: {}});</script>`;
+		const flights = parseFlightResponse(html);
+		expect(flights).toHaveLength(1);
+		expect(flights[0].segments).toEqual([
+			{ from: 'COS', to: 'DEN', date: '2026-12-19', airline: 'UA', flightNumber: '4642' },
+			{ from: 'DEN', to: 'DAY', date: '2026-12-19', airline: 'UA', flightNumber: '1234' }
+		]);
+	});
 });

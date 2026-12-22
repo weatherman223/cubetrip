@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { EnrichedCompetition } from '$lib/server/wca/types';
 	import type { FlightResult } from '$lib/server/flights/types';
+	import type { FailedAirportProbe } from '$lib/types';
 	import { formatMoney, formatMinorCurrency } from '$lib/utils/currency';
 	import { EVENT_NAMES } from '$lib/utils/events';
 	import { getStatusTailwind } from '$lib/utils/status-display';
@@ -21,8 +22,10 @@
 		flightDayProgress = null,
 		hasConflict = false,
 		nearestAirportIata = null,
+		failedAirports = [],
 		dataFetchedAt = null,
 		onRefresh = null,
+		onRetryFailedAirports = null,
 		refreshStatus = null,
 		currency = 'USD',
 		missedEvents = [],
@@ -50,8 +53,10 @@
 		flightDayProgress?: { daysCompleted: number; totalDays: number } | null;
 		hasConflict?: boolean;
 		nearestAirportIata?: string | null;
+		failedAirports?: FailedAirportProbe[];
 		dataFetchedAt?: string | null;
 		onRefresh?: ((compId: string) => void) | null;
+		onRetryFailedAirports?: ((compId: string, probes?: FailedAirportProbe[]) => void) | null;
 		refreshStatus?: 'wcif' | 'flights' | 'done' | 'partial' | 'error' | null;
 		currency?: string;
 		missedEvents?: string[];
@@ -108,6 +113,14 @@
 			? formatMinorCurrency(competition.wcif.baseEntryFee, competition.wcif.currencyCode ?? 'USD')
 			: null
 	);
+
+	const failedDestinations = $derived(
+		Array.from(new Set(failedAirports.map((p) => p.destination)))
+	);
+	const nearestFailed = $derived(
+		Boolean(nearestAirportIata && failedDestinations.includes(nearestAirportIata))
+	);
+	const isRefreshing = $derived(refreshStatus === 'wcif' || refreshStatus === 'flights');
 
 	function isEventExcluded(eventId: string): boolean {
 		if (excludedEvents.includes(eventId)) return true;
@@ -341,6 +354,13 @@
 									⚠ ARRIVES LATE
 								{/if}
 							</span>
+						{:else if flightDaysBefore === 0}
+							<span
+								class="mb-1 inline-block rounded-full bg-airline-open-deep px-2 py-0.5 font-mono text-[8px] font-semibold tracking-wider text-white"
+								title="Outbound departs the morning of day 1 and arrives before your first event"
+							>
+								SAME-DAY ARRIVAL
+							</span>
 						{:else if flightDaysBefore && flightDaysBefore > 1}
 							<span
 								class="mb-1 inline-block rounded-full bg-airline-sky/80 px-2 py-0.5 font-mono text-[8px] font-semibold tracking-wider text-white"
@@ -356,12 +376,53 @@
 							{cheapestFlight.origin} → {cheapestFlight.destination}
 						</p>
 						{#if nearestAirportIata}
-							<p
-								class="font-mono text-[8px] text-airline-amber-dark/70"
-								title="Nearest airport {nearestAirportIata} had no flights"
+							{#if nearestFailed}
+								<p
+									class="font-mono text-[8px] font-semibold text-airline-amber-dark"
+									title="{nearestAirportIata} errored during search — manually refresh to retry"
+								>
+									⚠ {nearestAirportIata} FAILED TO LOAD
+								</p>
+							{:else}
+								<p
+									class="font-mono text-[8px] text-airline-amber-dark/70"
+									title="Nearest airport {nearestAirportIata} had no flights"
+								>
+									↗ REROUTED FROM {nearestAirportIata}
+								</p>
+							{/if}
+						{/if}
+						{#if failedDestinations.length > 0}
+							<div
+								class="mt-1 rounded border border-airline-amber-dark/40 bg-airline-amber/10 px-1.5 py-1 text-center"
 							>
-								↗ REROUTED FROM {nearestAirportIata}
-							</p>
+								{#if !nearestFailed}
+									<p class="font-mono text-[8px] font-semibold text-airline-amber-dark">
+										⚠ {failedDestinations.slice(0, 3).join(', ')}{failedDestinations.length > 3
+											? ` +${failedDestinations.length - 3}`
+											: ''} failed
+									</p>
+								{/if}
+								{#if onRetryFailedAirports || onRefresh}
+									<button
+										type="button"
+										disabled={isRefreshing}
+										onclick={() =>
+											onRetryFailedAirports
+												? onRetryFailedAirports(competition.id)
+												: onRefresh?.(competition.id)}
+										class="cursor-pointer font-mono text-[8px] font-bold tracking-wider text-airline-amber-dark underline underline-offset-2 hover:text-airline-midnight disabled:cursor-not-allowed disabled:opacity-50"
+									>
+										{#if isRefreshing}
+											↻ RETRYING...
+										{:else}
+											↻ RETRY {failedDestinations.length === 1 ? failedDestinations[0] : 'FAILED'}
+										{/if}
+									</button>
+								{:else}
+									<p class="text-[8px] text-slate-600">Manually refresh to retry</p>
+								{/if}
+							</div>
 						{/if}
 						<p class="text-[9px] text-slate-500">
 							{cheapestFlight.airline} · {cheapestFlight.stops === 0
@@ -421,17 +482,46 @@
 							</p>
 						{/if}
 					</div>
-				{:else if !isDriveable && !cheapestFlight && flightFallbackUrl}
+				{:else if !isDriveable && !cheapestFlight && (flightFallbackUrl || failedDestinations.length > 0)}
 					<div class="text-center">
-						<p class="mb-1 text-[9px] text-slate-400">Prices unavailable</p>
-						<a
-							href={flightFallbackUrl}
-							target="_blank"
-							rel="noopener noreferrer external"
-							class="font-mono text-[9px] tracking-wider text-airline-sky underline-offset-2 transition-colors hover:text-airline-sky-light hover:underline"
-						>
-							CHECK GOOGLE FLIGHTS →
-						</a>
+						{#if failedDestinations.length > 0}
+							<p class="font-mono text-[8px] font-semibold text-airline-amber-dark">
+								⚠ {failedDestinations.slice(0, 3).join(', ')}{failedDestinations.length > 3
+									? ` +${failedDestinations.length - 3}`
+									: ''} failed to load
+							</p>
+							{#if onRetryFailedAirports || onRefresh}
+								<button
+									type="button"
+									disabled={isRefreshing}
+									onclick={() =>
+										onRetryFailedAirports
+											? onRetryFailedAirports(competition.id)
+											: onRefresh?.(competition.id)}
+									class="mt-0.5 mb-1 cursor-pointer font-mono text-[8px] font-bold tracking-wider text-airline-amber-dark underline underline-offset-2 hover:text-airline-midnight disabled:cursor-not-allowed disabled:opacity-50"
+								>
+									{#if isRefreshing}
+										↻ RETRYING...
+									{:else}
+										↻ RETRY {failedDestinations.length === 1 ? failedDestinations[0] : 'FAILED'}
+									{/if}
+								</button>
+							{:else}
+								<p class="mb-1 text-[8px] text-slate-500">Manually refresh to retry</p>
+							{/if}
+						{:else}
+							<p class="mb-1 text-[9px] text-slate-400">Prices unavailable</p>
+						{/if}
+						{#if flightFallbackUrl}
+							<a
+								href={flightFallbackUrl}
+								target="_blank"
+								rel="noopener noreferrer external"
+								class="block font-mono text-[9px] tracking-wider text-airline-sky underline-offset-2 transition-colors hover:text-airline-sky-light hover:underline"
+							>
+								CHECK GOOGLE FLIGHTS →
+							</a>
+						{/if}
 					</div>
 				{/if}
 
@@ -441,7 +531,7 @@
 						onclick={() => onOpenDrawer?.(competition.id)}
 						class="cursor-pointer rounded-lg bg-airline-midnight px-3 py-1.5 font-mono text-[10px] font-semibold tracking-wider text-airline-amber uppercase transition-colors hover:bg-airline-navy"
 					>
-						DETAILS & FARES →
+						FLIGHTS &amp; SCHEDULE
 					</button>
 				{/if}
 
@@ -451,7 +541,7 @@
 					rel="noopener noreferrer external"
 					class="font-mono text-[10px] tracking-wider text-airline-sky underline-offset-2 transition-colors hover:text-airline-sky-light hover:underline"
 				>
-					VIEW DETAILS →
+					WCA PAGE ↗
 				</a>
 			</div>
 		</div>

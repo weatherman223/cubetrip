@@ -12,9 +12,11 @@ vi.mock('@sveltejs/kit', () => ({
 vi.mock('$lib/server/wca', () => {
 	class WCAApiError extends Error {
 		status: number;
-		constructor(status: number, msg: string) {
+		retryAfterSeconds?: number;
+		constructor(status: number, msg: string, retryAfterSeconds?: number) {
 			super(msg);
 			this.status = status;
+			this.retryAfterSeconds = retryAfterSeconds;
 			this.name = 'WCAApiError';
 		}
 	}
@@ -71,6 +73,17 @@ describe('GET /api/competitions', () => {
 		const body = await response.json();
 		expect(body.error).toMatch(/wca api temporarily unavailable/i);
 		expect(body.code).toBe('UPSTREAM_UNAVAILABLE');
+	});
+
+	it('returns 429 with the wait time when WCA rate-limits us, not "unavailable"', async () => {
+		vi.mocked(fetchCompetitions).mockRejectedValue(new WCAApiError(429, 'limited', 42));
+		const response = await GET(event({ start: '2025-07-15', end: '2025-08-15' }));
+		expect(response.status).toBe(429);
+		expect(response.headers.get('Retry-After')).toBe('42');
+		const body = await response.json();
+		expect(body.code).toBe('RATE_LIMITED');
+		expect(body.error).toMatch(/try again in 42 seconds/i);
+		expect(body.error).not.toMatch(/unavailable/i);
 	});
 
 	it('returns competitions with wcif set to null on success', async () => {

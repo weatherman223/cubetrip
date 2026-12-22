@@ -1,12 +1,16 @@
 <script lang="ts">
 	import type { EnrichedCompetition } from '$lib/server/wca/types';
-	import type { CompFlightData } from '$lib/types';
+	import type { FlightResult } from '$lib/server/flights/types';
+	import type { CompFlightData, FailedAirportProbe } from '$lib/types';
 	import { retryUnknownComps } from '$lib/utils/wcif-retry';
 	import {
 		fetchFlightsForCompetitions,
 		searchFlightsForComp,
+		retryFailedAirportsForComp,
+		resolveOutboundSegments,
 		selectFilteredFlight,
 		fetchReturnFlights,
+		shiftDate,
 		type RouteEvent
 	} from '$lib/utils/flight-search';
 	import { findNearestAirports } from '$lib/utils/airport-lookup';
@@ -20,6 +24,7 @@
 	import EventFilter from '$lib/components/EventFilter.svelte';
 	import SortControl from '$lib/components/SortControl.svelte';
 	import PreferencesModal from '$lib/components/PreferencesModal.svelte';
+	import TutorialModal from '$lib/components/TutorialModal.svelte';
 	import SearchHero from '$lib/components/SearchHero.svelte';
 	import LoadingScreen from '$lib/components/LoadingScreen.svelte';
 	import LoadingProgress from '$lib/components/LoadingProgress.svelte';
@@ -66,7 +71,9 @@
 					? Math.round(parsedMaxPrice)
 					: null,
 			maxStops: (rawMaxStops === '0' ? 0 : rawMaxStops === '1' ? 1 : null) as 0 | 1 | null,
-			sameDay: p.get('sameDay')
+			sameDayArrive: p.get('sameDayArrive'),
+			sameDay: p.get('sameDay'),
+			hideWaitlist: p.get('hideWaitlist')
 		};
 	}
 	const urlState = readUrlState();
@@ -77,7 +84,10 @@
 		if (urlState.eventMatch) urlPrefOverrides.eventMatchMode = urlState.eventMatch;
 		if (urlState.maxPrice !== null) urlPrefOverrides.maxPrice = urlState.maxPrice;
 		if (urlState.maxStops !== null) urlPrefOverrides.maxStops = urlState.maxStops;
+		if (urlState.sameDayArrive === '1') urlPrefOverrides.allowSameDayArrival = true;
 		if (urlState.sameDay === '1') urlPrefOverrides.allowSameDayReturn = true;
+		if (urlState.hideWaitlist === '1') urlPrefOverrides.hideWaitlist = true;
+		if (urlState.hideWaitlist === '0') urlPrefOverrides.hideWaitlist = false;
 		if (Object.keys(urlPrefOverrides).length > 0) {
 			preferences.update(urlPrefOverrides);
 		}
@@ -87,14 +97,18 @@
 	let startDate = $state(toYMD(today));
 	let endDate = $state(toYMD(twoWeeks));
 	let hasSearched = $state(false);
-	let showClosed = $state(urlState.closed === '1');
+	let hideClosed = $state(urlState.closed !== '1');
 	let allowPartial = $state(
 		urlState.partial !== null ? urlState.partial === '1' : preferences.current.allowPartialDefault
 	);
 	let showPreferences = $state(false);
+	let showTutorial = $state(false);
 	let showSavedTrips = $state(false);
 	let drawerCompId = $state<string | null>(null);
 	let returnFlightsLoadingCompId = $state<string | null>(null);
+	let retryingAllFailed = $state(false);
+	let retryAllProgress = $state<{ done: number; total: number } | null>(null);
+	let retryAllAbortController: AbortController | null = null;
 	let showLocationPopover = $state(false);
 	let locationPopoverEl = $state<HTMLDivElement | undefined>(undefined);
 	let viewMode = $state<'list' | 'map'>(urlState.view === 'map' ? 'map' : 'list');
@@ -137,11 +151,13 @@
 		if (viewMode !== 'list') p.set('view', viewMode);
 		if (selectedEvents.size > 0) p.set('events', [...selectedEvents].join(','));
 		if (eventMatchMode !== 'any') p.set('eventMatch', eventMatchMode);
-		if (showClosed) p.set('closed', '1');
+		if (!hideClosed) p.set('closed', '1');
 		if (allowPartial) p.set('partial', '1');
 		if (prefs.maxPrice !== null && prefs.maxPrice > 0) p.set('maxPrice', String(prefs.maxPrice));
 		if (prefs.maxStops === 0 || prefs.maxStops === 1) p.set('maxStops', String(prefs.maxStops));
+		if (prefs.allowSameDayArrival) p.set('sameDayArrive', '1');
 		if (prefs.allowSameDayReturn) p.set('sameDay', '1');
+		if (prefs.hideWaitlist) p.set('hideWaitlist', '1');
 		const qs = p.toString();
 		const newUrl = qs ? `?${qs}` : window.location.pathname;
 		history.replaceState(null, '', newUrl);
@@ -252,33 +268,27 @@
 	let loading = $state(false);
 	let error: string | null = $state(null);
 
-	// Trigger retry for STATUS UNKNOWN competitions. We key on competition IDs so
-	// the effect only fires once per search, not on every in-place wcif mutation
-	// from the retry's onUpdate. A generation counter discards stale callbacks
-	// when a new search starts mid-retry (otherwise a late onUpdate from the
-	// previous search would clobber the current competitions array).
+	// Trigger retry for STATUS UNKNOWN competitions. We key on searchGeneration +
+	// the scoped competition IDs so the effect only fires once per search or filter
+	// expansion, not on in-place wcif mutations. A generation counter discards
+	// stale callbacks when a new search or filter change supersedes the run.
 	let retryKey = '';
 	let retryGeneration = 0;
+	let wcifAbortController: AbortController | null = null;
 	// Tracks whether WCIF retries are currently running. Used to hide the WCIF
 	// progress bar once retries exhaust (some comps legitimately have no WCIF,
 	// so wcifLoaded < wcifTotal is a permanent state, not an in-flight one).
 	let wcifRetriesInFlight = $state(false);
+	let wcifRateLimited = $state(false);
+	// Set at the first rate-limit pause so flights can start while the remaining
+	// WCIF loads. Latched (unlike wcifRateLimited) because closing the gate again
+	// when the pause ends would abort the flight search it just started.
+	let flightsReleased = $state(false);
 
-	$effect(() => {
-		if (!hasSearched || competitions.length === 0) return;
-		const key = competitions.map((c) => c.id).join(',');
-		if (key === retryKey) return;
-		retryKey = key;
-		const hasUnknown = competitions.some((c) => c.wcif === null);
-		if (!hasUnknown) return;
-		const gen = ++retryGeneration;
-		wcifRetriesInFlight = true;
-		retryUnknownComps(competitions, (updated) => {
-			if (gen === retryGeneration) competitions = updated;
-		}).finally(() => {
-			if (gen === retryGeneration) wcifRetriesInFlight = false;
-		});
-	});
+	// Cleanup pending WCIF fetches only on component unmount — NOT inside the
+	// retry $effect, whose re-run on `competitions = updated` would otherwise abort
+	// the in-flight batch.
+	$effect(() => () => wcifAbortController?.abort());
 
 	// Compute distance from the CLOSEST home airport (primary + additionals).
 	// A comp is "driveable" if any of the user's homes can reach it; the DISTANCE
@@ -403,10 +413,11 @@
 	// Keyed via $derived so non-search changes (e.g. sortBy, unit, allowPartial,
 	// flights.set) produce the same string and don't tear down an active search.
 	// Gated on !loading and !wcifRetriesInFlight so WCIF status (for closed-comp
-	// deferral) is settled before probing flights.
+	// deferral) is settled before probing flights — unless WCIF hits WCA's rate
+	// limit, when flights start with whatever has loaded (see detailsPending).
 	const flightSearchKey = $derived.by(() => {
 		const prefs = preferences.current;
-		if (loading || wcifRetriesInFlight || !prefs.homeAirport) return '';
+		if (loading || (wcifRetriesInFlight && !flightsReleased) || !prefs.homeAirport) return '';
 		// Scope flight search to comps the user can actually see — country/distance
 		// filters fully exclude comps from the UI, so probing flights for them
 		// (e.g. COS → Bogotá when the user picked North America only) wastes the
@@ -414,7 +425,7 @@
 		const searchPool = locationFilteredCompetitions;
 		if (searchPool.length === 0) return '';
 		const additionalIatas = prefs.additionalHomeAirports.map((a) => a.iata).join(',');
-		return `${searchGeneration}:${searchPool.map((c) => c.id).join(',')}:${prefs.homeAirport}:${additionalIatas}:${prefs.maxDaysBeforeComp}:${prefs.skipClosedFlights}:${prefs.currency}:${prefs.allowSameDayReturn}:${prefs.arrivalBufferMinutes}:${prefs.departureBufferMinutes}`;
+		return `${searchGeneration}:${searchPool.map((c) => c.id).join(',')}:${prefs.homeAirport}:${additionalIatas}:${prefs.maxDaysBeforeComp}:${prefs.skipClosedFlights}:${prefs.currency}:${prefs.allowSameDayArrival}:${prefs.allowSameDayReturn}:${prefs.arrivalBufferMinutes}:${prefs.departureBufferMinutes}`;
 	});
 
 	// Trigger flight fetching when flightSearchKey changes.
@@ -479,13 +490,15 @@
 				{
 					currency: prefs.currency,
 					maxStops: prefs.maxStops,
+					allowSameDayArrival: prefs.allowSameDayArrival,
 					allowSameDayReturn: prefs.allowSameDayReturn,
 					arrivalBufferMinutes: prefs.arrivalBufferMinutes,
 					departureBufferMinutes: prefs.departureBufferMinutes,
 					getCompOptions: (c) => ({
 						activeEvents: activeEventsByComp.get(c.id),
 						leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
-					})
+					}),
+					detailsPending: () => wcifRetriesInFlight
 				}
 			).then(() => {
 				if (gen === flightGeneration) {
@@ -502,6 +515,10 @@
 			if (flightAbortController === controller) {
 				flightAbortController = null;
 			}
+			retryAllAbortController?.abort();
+			retryAllAbortController = null;
+			retryingAllFailed = false;
+			retryAllProgress = null;
 		};
 	});
 
@@ -519,12 +536,74 @@
 		});
 	});
 
+	// Scope WCIF fetches and progress strictly to competitions matching the user's
+	// location (country + max distance) and event filters so regional/event-filtered
+	// searches don't spend WCA's 60 req/min budget on hidden global competitions.
+	const wcifScopedCompetitions = $derived.by(() => {
+		if (selectedEvents.size === 0) return locationFilteredCompetitions;
+		if (eventMatchMode === 'all') {
+			const required = [...selectedEvents];
+			return locationFilteredCompetitions.filter(
+				(c) => c.event_ids.length > 0 && required.every((e) => c.event_ids.includes(e))
+			);
+		}
+		return locationFilteredCompetitions.filter((c) =>
+			c.event_ids.some((e) => selectedEvents.has(e))
+		);
+	});
+
+	$effect(() => {
+		if (!hasSearched || loading || competitions.length === 0) return;
+		const scoped = wcifScopedCompetitions;
+		const key = `${searchGeneration}:${scoped.map((c) => c.id).join(',')}`;
+		if (key === retryKey) return;
+		retryKey = key;
+
+		wcifAbortController?.abort();
+		wcifAbortController = null;
+		const targetIds = new Set(scoped.filter((c) => c.wcif === null).map((c) => c.id));
+		if (targetIds.size === 0) {
+			wcifRetriesInFlight = false;
+			wcifRateLimited = false;
+			flightsReleased = false;
+			return;
+		}
+
+		const controller = new AbortController();
+		wcifAbortController = controller;
+		const gen = ++retryGeneration;
+		wcifRetriesInFlight = true;
+		wcifRateLimited = false;
+		retryUnknownComps(
+			competitions,
+			(updated) => {
+				if (gen === retryGeneration) competitions = updated;
+			},
+			{
+				targetIds,
+				signal: controller.signal,
+				onRateLimitChange: (limited) => {
+					if (gen !== retryGeneration) return;
+					wcifRateLimited = limited;
+					if (limited) flightsReleased = true;
+				}
+			}
+		).finally(() => {
+			if (gen === retryGeneration) {
+				wcifRetriesInFlight = false;
+				wcifRateLimited = false;
+				flightsReleased = false;
+				if (wcifAbortController === controller) wcifAbortController = null;
+			}
+		});
+	});
+
 	// Filter + sort
 	const filteredCompetitions = $derived.by(() => {
 		const prefs = preferences.current;
 		let result: typeof competitions = locationFilteredCompetitions;
 
-		if (!showClosed) {
+		if (hideClosed) {
 			result = result.filter(
 				(c) =>
 					c.wcif === null ||
@@ -533,6 +612,10 @@
 					c.wcif.registrationStatus === 'on-the-spot' ||
 					c.wcif.registrationStatus === 'not-open-yet'
 			);
+		}
+
+		if (prefs.hideWaitlist) {
+			result = result.filter((c) => c.wcif?.registrationStatus !== 'waitlist');
 		}
 
 		if (selectedEvents.size > 0) {
@@ -603,6 +686,9 @@
 	const closedCount = $derived(
 		locationFilteredCompetitions.filter((c) => c.wcif?.registrationStatus === 'closed').length
 	);
+	const waitlistCount = $derived(
+		locationFilteredCompetitions.filter((c) => c.wcif?.registrationStatus === 'waitlist').length
+	);
 
 	// Filter-aware empty-state copy: when the search DID find competitions but
 	// the user's own filters hid every one, say so — the default StatusMessage
@@ -619,7 +705,8 @@
 			if (prefs.allowedCountries.length > 0) parts.push('country filter');
 			causes.push(`${hiddenByLocation} beyond your ${parts.join(' and ') || 'travel filters'}`);
 		}
-		if (!showClosed && closedCount > 0) causes.push(`${closedCount} full/closed`);
+		if (hideClosed && closedCount > 0) causes.push(`${closedCount} closed`);
+		if (prefs.hideWaitlist && waitlistCount > 0) causes.push(`${waitlistCount} waitlisted`);
 		if (selectedEvents.size > 0) causes.push('event filter active');
 		const hasFlightFilter =
 			(prefs.maxPrice !== null && prefs.maxPrice > 0) ||
@@ -653,8 +740,11 @@
 		} else if (prefs.maxStops === 1) {
 			segments.push('≤ 1 STOP');
 		}
+		if (prefs.allowSameDayArrival) {
+			segments.push('SAME-DAY ARRIVE');
+		}
 		if (prefs.allowSameDayReturn) {
-			segments.push('SAME-DAY');
+			segments.push('SAME-DAY RETURN');
 		}
 		return segments.length === 0 ? 'ALL DESTINATIONS' : segments.join(' · ');
 	});
@@ -666,6 +756,7 @@
 			(preferences.current.maxPrice !== null && preferences.current.maxPrice > 0) ||
 			preferences.current.maxStops === 0 ||
 			preferences.current.maxStops === 1 ||
+			preferences.current.allowSameDayArrival ||
 			preferences.current.allowSameDayReturn
 	);
 
@@ -691,8 +782,8 @@
 	// Progress counters for the sticky strip. Both streams already push updates via
 	// existing callbacks (retryUnknownComps → competitions reassignment, fetchFlights
 	// → flights.set), so these derivations react without extra wiring.
-	const wcifLoaded = $derived(competitions.filter((c) => c.wcif !== null).length);
-	const wcifTotal = $derived(competitions.length);
+	const wcifLoaded = $derived(wcifScopedCompetitions.filter((c) => c.wcif !== null).length);
+	const wcifTotal = $derived(wcifScopedCompetitions.length);
 	const nonDriveableCount = $derived(
 		locationFilteredCompetitions.filter((c) => {
 			const dist = distances.get(c.id);
@@ -700,11 +791,16 @@
 		}).length
 	);
 	const flightsResolved = $derived(flights.size);
-	const flightModeSubtitle = $derived(
-		preferences.current.maxDaysBeforeComp === 1
-			? 'Checking day-before flights (auto-widens if needed)'
-			: `Checking 1–${preferences.current.maxDaysBeforeComp} days before`
-	);
+	const flightModeSubtitle = $derived.by(() => {
+		const p = preferences.current;
+		if (p.maxDaysBeforeComp === 1) {
+			return p.allowSameDayArrival
+				? 'Checking same-day & day-before flights (auto-widens if needed)'
+				: 'Checking day-before flights (auto-widens if needed)';
+		}
+		const startDay = p.allowSameDayArrival ? 0 : 1;
+		return `Checking ${startDay}–${p.maxDaysBeforeComp} days before`;
+	});
 	// Screen-reader fare-progress summary: the visual feed updates far too often
 	// to be a live region (it's aria-live="off"), so announce at most one line
 	// per 25% milestone instead — the string only changes when the quartile does.
@@ -732,6 +828,13 @@
 
 		flightAbortController?.abort();
 		flightAbortController = null;
+		retryAllAbortController?.abort();
+		retryAllAbortController = null;
+		retryingAllFailed = false;
+		retryAllProgress = null;
+		wcifAbortController?.abort();
+		wcifAbortController = null;
+		wcifRateLimited = false;
 		flightGeneration++;
 		flightsLoading = false;
 		frozenCostOrder = null;
@@ -752,6 +855,7 @@
 		retryGeneration++;
 		retryKey = '';
 		wcifRetriesInFlight = false;
+		flightsReleased = false;
 		try {
 			const res = await fetch(`/api/competitions?start=${start}&end=${end}`);
 			if (!res.ok) {
@@ -825,6 +929,7 @@
 					];
 					const activeEvents = activeEventsByComp.get(compId);
 					const leaveEarlyLocal = leaveEarlyByComp.get(compId) ?? null;
+					const existingFlight = flights.get(compId);
 					const result = await searchFlightsForComp(
 						comp,
 						homeAirports,
@@ -838,30 +943,41 @@
 							maxStops: prefs.maxStops,
 							activeEvents,
 							leaveEarlyLocal,
+							allowSameDayArrival: prefs.allowSameDayArrival,
 							allowSameDayReturn: prefs.allowSameDayReturn,
 							arrivalBufferMinutes: prefs.arrivalBufferMinutes,
 							departureBufferMinutes: prefs.departureBufferMinutes
 						}
 					);
-					flights.set(compId, result);
+					const finalResult =
+						result.primary === null && existingFlight?.primary
+							? {
+									...existingFlight,
+									failedAirports: result.failedAirports ?? existingFlight.failedAirports
+								}
+							: result;
+					if (result.primary === null && existingFlight?.primary) {
+						flightsFailed = true;
+					}
+					flights.set(compId, finalResult);
 					lastSearchedSchedule.set(compId, {
 						activeEventsKey: [...(activeEvents ?? [])].sort().join(','),
 						leaveEarlyLocal
 					});
 					dirtyComps.delete(compId);
 					if (bookmarks.has(compId)) {
-						const selected = selectFilteredFlight(result, comp, {
+						const selected = selectFilteredFlight(finalResult, comp, {
 							maxPrice: prefs.maxPrice,
 							maxStops: prefs.maxStops,
 							activeEvents,
 							arrivalBufferMinutes: prefs.arrivalBufferMinutes,
 							primaryHome: prefs.homeAirport
 						});
-						const primary = selected.primary ?? result.primary;
+						const primary = selected.primary ?? finalResult.primary;
 						if (primary) {
 							bookmarks.updateFlightSnapshot(compId, {
 								price: primary.flight.price,
-								currency: primary.flight.currency || result.currency || prefs.currency,
+								currency: primary.flight.currency || finalResult.currency || prefs.currency,
 								route: `${primary.flight.origin} → ${primary.flight.destination}`
 							});
 						}
@@ -880,6 +996,121 @@
 
 		// Clear the status after the fade animation
 		setTimeout(() => setRefreshStatus(compId, null), 2500);
+	}
+
+	async function retryCompFailedAirports(
+		compId: string,
+		probes?: FailedAirportProbe[],
+		signal?: AbortSignal
+	) {
+		const comp = competitions.find((c) => c.id === compId);
+		const existing = flights.get(compId);
+		const prefs = preferences.current;
+		if (!comp || !existing || !prefs.homeAirport) {
+			await refreshCompetition(compId);
+			return;
+		}
+
+		const dist = distances.get(compId);
+		if (dist !== undefined && dist <= prefs.driveableRadius) return;
+
+		const homeAirports = [prefs.homeAirport, ...prefs.additionalHomeAirports.map((a) => a.iata)];
+		const activeEvents = activeEventsByComp.get(compId);
+		const leaveEarlyLocal = leaveEarlyByComp.get(compId) ?? null;
+
+		setRefreshStatus(compId, 'flights');
+		try {
+			const merged = await retryFailedAirportsForComp(comp, existing, homeAirports, {
+				currency: prefs.currency,
+				maxStops: prefs.maxStops,
+				activeEvents,
+				leaveEarlyLocal,
+				allowSameDayArrival: prefs.allowSameDayArrival,
+				allowSameDayReturn: prefs.allowSameDayReturn,
+				arrivalBufferMinutes: prefs.arrivalBufferMinutes,
+				departureBufferMinutes: prefs.departureBufferMinutes,
+				probes,
+				signal
+			});
+			if (signal?.aborted) {
+				setRefreshStatus(compId, null);
+				return;
+			}
+			flights.set(compId, merged);
+			if (bookmarks.has(compId)) {
+				const selected = selectFilteredFlight(merged, comp, {
+					maxPrice: prefs.maxPrice,
+					maxStops: prefs.maxStops,
+					activeEvents,
+					arrivalBufferMinutes: prefs.arrivalBufferMinutes,
+					primaryHome: prefs.homeAirport
+				});
+				const primary = selected.primary ?? merged.primary;
+				if (primary) {
+					bookmarks.updateFlightSnapshot(compId, {
+						price: primary.flight.price,
+						currency: primary.flight.currency || merged.currency || prefs.currency,
+						route: `${primary.flight.origin} → ${primary.flight.destination}`
+					});
+				}
+			}
+			dataFetchedAt = new Date().toISOString();
+			const retriedKeys = new Set(
+				(probes ?? existing.failedAirports ?? []).map((p) => `${p.origin}:${p.destination}`)
+			);
+			const anyStillFailed = (merged.failedAirports ?? []).some((p) =>
+				retriedKeys.has(`${p.origin}:${p.destination}`)
+			);
+			setRefreshStatus(compId, anyStillFailed ? 'partial' : 'done');
+		} catch {
+			if (signal?.aborted) {
+				setRefreshStatus(compId, null);
+				return;
+			}
+			setRefreshStatus(compId, 'error');
+		}
+		setTimeout(() => setRefreshStatus(compId, null), 2500);
+	}
+
+	const failedFlightComps = $derived(
+		filteredCompetitions.filter((c) => {
+			const dist = distances.get(c.id);
+			const isDriveable = dist !== undefined && dist <= preferences.current.driveableRadius;
+			if (isDriveable) return false;
+			return (flights.get(c.id)?.failedAirports?.length ?? 0) > 0;
+		})
+	);
+
+	const failedRouteCount = $derived(
+		failedFlightComps.reduce((sum, c) => sum + (flights.get(c.id)?.failedAirports?.length ?? 0), 0)
+	);
+
+	async function retryAllFailedFlights() {
+		if (retryingAllFailed || flightsLoading || failedFlightComps.length === 0) return;
+		const compIds = failedFlightComps.map((c) => c.id);
+		const controller = new AbortController();
+		retryAllAbortController = controller;
+		retryingAllFailed = true;
+		retryAllProgress = { done: 0, total: compIds.length };
+
+		try {
+			for (let i = 0; i < compIds.length; i++) {
+				if (controller.signal.aborted) break;
+				await retryCompFailedAirports(compIds[i], undefined, controller.signal);
+				if (controller.signal.aborted) break;
+				retryAllProgress = { done: i + 1, total: compIds.length };
+			}
+		} finally {
+			if (retryAllAbortController === controller) {
+				retryAllAbortController = null;
+			}
+			retryingAllFailed = false;
+			retryAllProgress = null;
+		}
+	}
+
+	function stopRetryAllFailedFlights() {
+		retryAllAbortController?.abort();
 	}
 
 	async function regenerateCompFlights(compId: string) {
@@ -913,6 +1144,7 @@
 					maxStops: prefs.maxStops,
 					activeEvents,
 					leaveEarlyLocal,
+					allowSameDayArrival: prefs.allowSameDayArrival,
 					allowSameDayReturn: prefs.allowSameDayReturn,
 					arrivalBufferMinutes: prefs.arrivalBufferMinutes,
 					departureBufferMinutes: prefs.departureBufferMinutes
@@ -949,7 +1181,46 @@
 		setTimeout(() => setRefreshStatus(compId, null), 2500);
 	}
 
-	async function fetchCompReturnFlights(compId: string, returnDate: string) {
+	function backfillOutboundSegments(
+		data: CompFlightData,
+		refreshedFlights: FlightResult[]
+	): CompFlightData {
+		if (refreshedFlights.length === 0) return data;
+		const withSegments = (item: typeof data.primary) => {
+			if (!item || (item.flight.segments && item.flight.segments.length > 0)) return item;
+			const match = refreshedFlights.find(
+				(rf) =>
+					rf.segments &&
+					rf.segments.length > 0 &&
+					rf.origin === item.flight.origin &&
+					rf.destination === item.flight.destination &&
+					rf.departureTime === item.flight.departureTime &&
+					rf.airline === item.flight.airline
+			);
+			return match ? { ...item, flight: { ...item.flight, segments: match.segments } } : item;
+		};
+		return {
+			...data,
+			primary: withSegments(data.primary),
+			cheaperAlt: withSegments(data.cheaperAlt),
+			cheaperFromAlt: withSegments(data.cheaperFromAlt),
+			itineraries: data.itineraries?.map((it) => withSegments(it)!)
+		};
+	}
+
+	async function fetchCompReturnFlights(
+		compId: string,
+		returnDate: string,
+		opts?: {
+			destIata?: string;
+			homeIata?: string;
+			outboundDepartDate?: string;
+			outboundKey?: string;
+			outboundFlight?: FlightResult;
+			outboundReturnDateUsed?: string;
+			skipCache?: boolean;
+		}
+	) {
 		const comp = competitions.find((c) => c.id === compId);
 		const prefs = preferences.current;
 		if (!comp || !returnDate) return;
@@ -958,24 +1229,61 @@
 		const existing = flights.get(compId);
 		const primary = filtered ?? existing?.primary ?? null;
 
+		const outboundFlight = opts?.outboundFlight ?? primary?.flight ?? null;
 		const destIata =
-			primary?.flight.destination ??
+			opts?.destIata ??
+			outboundFlight?.destination ??
 			existing?.nearestAirportIata ??
 			findNearestAirports(comp.latitude_degrees, comp.longitude_degrees, 1)[0]?.airport.iata ??
 			null;
-		const homeIata = primary?.flight.origin ?? prefs.homeAirport ?? null;
+		const homeIata = opts?.homeIata ?? outboundFlight?.origin ?? prefs.homeAirport ?? null;
 		if (!destIata || !homeIata) return;
+
+		const outboundDepartDate =
+			opts?.outboundDepartDate ??
+			(outboundFlight?.departureTime?.slice(0, 10) ||
+				(primary ? shiftDate(comp.start_date, -primary.daysBefore) : undefined));
+		const skipCache = Boolean(opts?.skipCache || existing?.returnError);
 
 		returnFlightsLoadingCompId = compId;
 		try {
+			let outboundSegments = outboundFlight?.segments;
+			let updatedExisting = existing;
+
+			if (
+				(!outboundSegments || outboundSegments.length === 0) &&
+				outboundFlight &&
+				outboundDepartDate
+			) {
+				const rtProbeReturnDate =
+					opts?.outboundReturnDateUsed || existing?.returnDateUsed || returnDate;
+				const resolved = await resolveOutboundSegments(
+					outboundFlight,
+					outboundDepartDate,
+					rtProbeReturnDate,
+					prefs.currency,
+					prefs.maxStops
+				);
+				if (resolved.segments && resolved.segments.length > 0) {
+					outboundSegments = resolved.segments;
+					if (updatedExisting) {
+						updatedExisting = backfillOutboundSegments(updatedExisting, resolved.refreshedFlights);
+					}
+				}
+			}
+
 			const result = await fetchReturnFlights(
 				destIata,
 				homeIata,
 				returnDate,
 				prefs.currency,
-				prefs.maxStops
+				prefs.maxStops,
+				undefined,
+				outboundDepartDate,
+				skipCache,
+				outboundSegments
 			);
-			const base: CompFlightData = existing ?? {
+			const base: CompFlightData = updatedExisting ?? {
 				primary: null,
 				cheaperAlt: null,
 				cheaperFromAlt: null,
@@ -985,7 +1293,13 @@
 				...base,
 				fallbackUrl: base.fallbackUrl ?? result.fallbackUrl,
 				returnItineraries: result.flights,
-				returnDateUsed: returnDate
+				returnDateUsed: returnDate,
+				returnRoute: { origin: destIata, destination: homeIata },
+				returnOutboundKey: opts?.outboundKey ?? null,
+				returnPricingMode: result.pricingMode,
+				returnFallbackUrl: result.fallbackUrl,
+				returnRoundTripUrl: result.roundTripFallbackUrl,
+				returnError: result.error
 			});
 		} finally {
 			if (returnFlightsLoadingCompId === compId) {
@@ -1025,6 +1339,13 @@
 	function goHome() {
 		flightAbortController?.abort();
 		flightAbortController = null;
+		retryAllAbortController?.abort();
+		retryAllAbortController = null;
+		retryingAllFailed = false;
+		retryAllProgress = null;
+		wcifAbortController?.abort();
+		wcifAbortController = null;
+		wcifRateLimited = false;
 		flightGeneration++;
 		flightsLoading = false;
 		frozenCostOrder = null;
@@ -1050,23 +1371,14 @@
 </script>
 
 {#if !hasSearched}
-	<div class="relative">
-		{#if bookmarks.count > 0}
-			<button
-				type="button"
-				onclick={() => (showSavedTrips = true)}
-				class="fixed top-4 right-4 z-40 flex cursor-pointer items-center gap-1.5 rounded-lg border border-airline-slate/40 bg-airline-midnight/80 px-3 py-1.5 font-mono text-[10px] tracking-widest text-airline-slate-light uppercase backdrop-blur transition-colors hover:border-airline-amber/50 hover:text-airline-amber"
-			>
-				<span class="text-airline-amber" aria-hidden="true">★</span>
-				SAVED ({bookmarks.count})
-			</button>
-		{/if}
-		<SearchHero
-			{error}
-			onSearch={searchCompetitions}
-			onOpenSettings={() => (showPreferences = true)}
-		/>
-	</div>
+	<SearchHero
+		{error}
+		onSearch={searchCompetitions}
+		onOpenSettings={() => (showPreferences = true)}
+		onOpenTutorial={() => (showTutorial = true)}
+		savedCount={bookmarks.count}
+		onOpenSaved={() => (showSavedTrips = true)}
+	/>
 {:else if loading && competitions.length === 0}
 	<LoadingScreen />
 {:else}
@@ -1086,7 +1398,14 @@
 						</p>
 					</div>
 				</button>
-				<div class="flex items-center gap-2">
+				<div class="flex flex-wrap items-center gap-2">
+					<button
+						type="button"
+						onclick={() => (showTutorial = true)}
+						class="flex cursor-pointer items-center gap-1.5 rounded-lg border border-airline-sky/40 bg-airline-sky/10 px-3 py-2 font-mono text-[10px] font-semibold tracking-widest text-airline-sky uppercase transition-colors hover:border-airline-sky hover:bg-airline-sky/20"
+					>
+						? GUIDE
+					</button>
 					<button
 						type="button"
 						onclick={() => (showSavedTrips = true)}
@@ -1127,29 +1446,60 @@
 
 			<!-- Filter toggle bar -->
 			<div class="flex flex-wrap items-center justify-between gap-y-2">
-				<label class="group flex cursor-pointer items-center gap-2.5">
-					<div class="toggle-track relative">
-						<input type="checkbox" bind:checked={showClosed} class="peer sr-only" />
-						<div
-							class="h-5 w-9 rounded-full bg-airline-slate transition-colors peer-checked:bg-airline-amber"
-						></div>
-						<div
-							class="absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-transform peer-checked:translate-x-4"
-						></div>
-					</div>
-					<span
-						class="font-mono text-[10px] tracking-widest text-airline-slate-light uppercase transition-colors group-hover:text-white"
-					>
-						SHOW FULL/CLOSED COMPETITIONS
-					</span>
-					{#if closedCount > 0 && !showClosed}
+				<div class="flex flex-wrap items-center gap-x-5 gap-y-2">
+					<label class="group flex cursor-pointer items-center gap-2.5">
+						<div class="toggle-track relative">
+							<input type="checkbox" bind:checked={hideClosed} class="peer sr-only" />
+							<div
+								class="h-5 w-9 rounded-full bg-airline-slate transition-colors peer-checked:bg-airline-amber"
+							></div>
+							<div
+								class="absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-transform peer-checked:translate-x-4"
+							></div>
+						</div>
 						<span
-							class="rounded-full bg-airline-slate/40 px-2 py-px font-mono text-[9px] text-airline-slate-light"
+							class="font-mono text-[10px] tracking-widest text-airline-slate-light uppercase transition-colors group-hover:text-white"
 						>
-							+{closedCount} HIDDEN
+							HIDE CLOSED
 						</span>
-					{/if}
-				</label>
+						{#if closedCount > 0 && hideClosed}
+							<span
+								class="rounded-full bg-airline-slate/40 px-2 py-px font-mono text-[9px] text-airline-slate-light"
+							>
+								+{closedCount} HIDDEN
+							</span>
+						{/if}
+					</label>
+
+					<label class="group flex cursor-pointer items-center gap-2.5">
+						<div class="toggle-track relative">
+							<input
+								type="checkbox"
+								checked={preferences.current.hideWaitlist}
+								onchange={(e) => preferences.update({ hideWaitlist: e.currentTarget.checked })}
+								class="peer sr-only"
+							/>
+							<div
+								class="h-5 w-9 rounded-full bg-airline-slate transition-colors peer-checked:bg-airline-amber"
+							></div>
+							<div
+								class="absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-transform peer-checked:translate-x-4"
+							></div>
+						</div>
+						<span
+							class="font-mono text-[10px] tracking-widest text-airline-slate-light uppercase transition-colors group-hover:text-white"
+						>
+							HIDE WAITLIST
+						</span>
+						{#if waitlistCount > 0 && preferences.current.hideWaitlist}
+							<span
+								class="rounded-full bg-airline-slate/40 px-2 py-px font-mono text-[9px] text-airline-slate-light"
+							>
+								+{waitlistCount} HIDDEN
+							</span>
+						{/if}
+					</label>
+				</div>
 				<div class="flex flex-wrap items-center gap-3">
 					<!-- Travel filters trigger + popover -->
 					<div class="relative" bind:this={locationPopoverEl}>
@@ -1181,6 +1531,7 @@
 									<FlightFilters
 										maxPrice={preferences.current.maxPrice}
 										maxStops={preferences.current.maxStops}
+										allowSameDayArrival={preferences.current.allowSameDayArrival}
 										allowSameDayReturn={preferences.current.allowSameDayReturn}
 										currency={preferences.current.currency}
 										onChange={(partial) => preferences.update(partial)}
@@ -1219,7 +1570,12 @@
 				legitimately have no WCIF (newly announced, setup pending), and
 				leaving the bar at "57/73" forever looks like a hang. -->
 			{#if wcifRetriesInFlight && wcifTotal > 0 && wcifLoaded < wcifTotal}
-				<LoadingProgress label="WCIF RECORDS" current={wcifLoaded} total={wcifTotal} />
+				<LoadingProgress
+					label="WCIF RECORDS"
+					current={wcifLoaded}
+					total={wcifTotal}
+					subtitle={wcifRateLimited ? 'Paused briefly for WCA API rate limit…' : undefined}
+				/>
 			{/if}
 			{#if flightsLoading && nonDriveableCount > 0}
 				<LoadingProgress
@@ -1270,9 +1626,42 @@
 
 	<!-- Main content -->
 	<main id="main-content" class="mx-auto max-w-5xl px-4 py-8">
-		<p role="status" class="mb-6 font-mono text-xs tracking-wider text-airline-slate-light">
-			{filteredCompetitions.length} DEPARTURE{filteredCompetitions.length !== 1 ? 'S' : ''} FOUND
-		</p>
+		<div class="mb-6 flex flex-wrap items-center justify-between gap-3">
+			<p role="status" class="font-mono text-xs tracking-wider text-airline-slate-light">
+				{filteredCompetitions.length} DEPARTURE{filteredCompetitions.length !== 1 ? 'S' : ''} FOUND
+			</p>
+			{#if !flightsLoading && (retryingAllFailed || failedFlightComps.length > 0)}
+				<div class="flex flex-wrap items-center gap-2">
+					{#if retryingAllFailed}
+						<span
+							class="inline-flex items-center gap-1.5 rounded-lg border border-airline-amber/50 bg-airline-amber/15 px-3 py-1.5 font-mono text-[10px] font-semibold tracking-wider text-airline-amber uppercase"
+						>
+							<span class="inline-block animate-spin">↻</span>
+							RETRYING FAILED FLIGHTS ({retryAllProgress?.done ?? 0}/{retryAllProgress?.total ??
+								0})...
+						</span>
+						<button
+							type="button"
+							onclick={stopRetryAllFailedFlights}
+							class="cursor-pointer rounded-lg border border-airline-slate/50 bg-airline-midnight px-2.5 py-1.5 font-mono text-[10px] font-semibold tracking-wider text-slate-300 uppercase transition-colors hover:border-airline-amber/50 hover:text-white"
+						>
+							STOP
+						</button>
+					{:else}
+						<button
+							type="button"
+							onclick={retryAllFailedFlights}
+							class="cursor-pointer rounded-lg border border-airline-amber/60 bg-airline-amber/15 px-3 py-1.5 font-mono text-[10px] font-semibold tracking-wider text-airline-amber uppercase transition-colors hover:bg-airline-amber hover:text-airline-midnight"
+						>
+							↻ RETRY ALL FAILED FLIGHTS ({failedFlightComps.length} comp{failedFlightComps.length ===
+							1
+								? ''
+								: 's'} · {failedRouteCount} route{failedRouteCount === 1 ? '' : 's'})
+						</button>
+					{/if}
+				</div>
+			{/if}
+		</div>
 
 		{#if viewMode === 'map'}
 			<MapView
@@ -1303,6 +1692,7 @@
 				{flightDayProgress}
 				{dataFetchedAt}
 				onRefresh={refreshCompetition}
+				onRetryFailedAirports={retryCompFailedAirports}
 				{refreshStatuses}
 				driveableRadius={preferences.current.driveableRadius}
 				unit={preferences.current.unit}
@@ -1324,6 +1714,15 @@
 {/if}
 
 <PreferencesModal open={showPreferences} onClose={() => (showPreferences = false)} />
+
+<TutorialModal
+	open={showTutorial}
+	onClose={() => (showTutorial = false)}
+	onOpenSettings={() => {
+		showTutorial = false;
+		showPreferences = true;
+	}}
+/>
 
 <SavedTripsModal
 	open={showSavedTrips}
@@ -1366,6 +1765,7 @@
 	onFetchReturnFlights={fetchCompReturnFlights}
 	returnFlightsLoading={drawerComp !== null && returnFlightsLoadingCompId === drawerComp.id}
 	onRefresh={refreshCompetition}
+	onRetryFailedAirports={retryCompFailedAirports}
 	refreshStatus={drawerComp ? (refreshStatuses.get(drawerComp.id) ?? null) : null}
 />
 

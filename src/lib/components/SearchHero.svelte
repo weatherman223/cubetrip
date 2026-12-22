@@ -3,18 +3,25 @@
 	import DistanceLimitSlider from './DistanceLimitSlider.svelte';
 	import CountryFilter from './CountryFilter.svelte';
 	import FlightFilters from './FlightFilters.svelte';
-	import { preferences } from '$lib/stores/preferences.svelte';
+	import { preferences, MAX_DISTANCE_KM } from '$lib/stores/preferences.svelte';
 	import { findNearbyAirports } from '$lib/utils/airport-lookup';
+	import { formatMoney } from '$lib/utils/currency';
 	import type { Airport } from '$lib/types';
-	import { getWeekend } from '$lib/utils/dates';
+	import { getWeekend, toYMD } from '$lib/utils/dates';
 
 	let {
 		onSearch,
 		onOpenSettings,
+		onOpenTutorial = undefined,
+		savedCount = 0,
+		onOpenSaved = undefined,
 		error = null
 	}: {
 		onSearch: (start: string, end: string) => void;
 		onOpenSettings: () => void;
+		onOpenTutorial?: () => void;
+		savedCount?: number;
+		onOpenSaved?: () => void;
 		error?: string | null;
 	} = $props();
 
@@ -38,7 +45,7 @@
 	// Collapsed by default once the user has picked at least one — keeps the hero tight.
 	let showAdd = $state(false);
 
-	// Travel filters (distance limit + country/continent allowlist) live in their
+	// Travel filters (distance limit + flight filters + country/continent allowlist) live in their
 	// own collapsible section so the hero stays compact for users who don't need them.
 	let showTravelFilters = $state(false);
 
@@ -46,6 +53,13 @@
 		const wk = getWeekend(weeksAhead);
 		start = wk.start;
 		end = wk.end;
+	}
+
+	function selectNext30Days() {
+		const now = new Date();
+		const plus30 = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 30);
+		start = toYMD(now);
+		end = toYMD(plus30);
 	}
 
 	function handleAirportSelect(airport: { iata: string; latitude: number; longitude: number }) {
@@ -107,6 +121,29 @@
 		if (rangeWeeks >= 3) reasons.push(`a ${Math.round(rangeWeeks)}-week range`);
 		return reasons;
 	});
+
+	const activeFilterTags = $derived.by(() => {
+		const prefs = preferences.current;
+		const tags: string[] = [];
+		if (prefs.allowSameDayArrival) tags.push('SAME-DAY ARRIVE');
+		if (prefs.allowSameDayReturn) tags.push('SAME-DAY RETURN');
+		if (prefs.maxStops === 0) tags.push('NONSTOP');
+		else if (prefs.maxStops === 1) tags.push('≤1 STOP');
+		if (prefs.maxPrice !== null && prefs.maxPrice > 0) {
+			tags.push(`≤ ${formatMoney(prefs.maxPrice, prefs.currency)}`);
+		}
+		if (prefs.currency !== 'USD') tags.push(prefs.currency);
+		if (prefs.maxDistanceKm < MAX_DISTANCE_KM && prefs.homeLatitude !== null) {
+			const val = prefs.unit === 'km' ? prefs.maxDistanceKm : prefs.maxDistanceKm / 1.60934;
+			tags.push(`≤ ${Math.round(val).toLocaleString()} ${prefs.unit}`);
+		}
+		if (prefs.allowedCountries.length > 0) {
+			tags.push(
+				`${prefs.allowedCountries.length} COUNTR${prefs.allowedCountries.length === 1 ? 'Y' : 'IES'}`
+			);
+		}
+		return tags;
+	});
 </script>
 
 <!-- <main id="main-content"> keeps the layout skip-link functional on the hero;
@@ -114,7 +151,7 @@
 	id stays unique. -->
 <main
 	id="main-content"
-	class="hero-container relative flex min-h-[calc(100vh-80px)] flex-col items-center justify-center px-4 py-16"
+	class="hero-container relative flex min-h-[calc(100vh-80px)] flex-col items-center justify-center px-4 py-12"
 >
 	<!-- Background atmosphere -->
 	<div class="pointer-events-none absolute inset-0 overflow-hidden">
@@ -139,34 +176,67 @@
 	</div>
 
 	<!-- Branding -->
-	<div class="hero-brand relative mb-10 text-center">
-		<div class="mb-3 text-6xl sm:text-7xl">✈</div>
+	<div class="hero-brand relative mb-8 text-center">
+		<div class="mb-2 text-5xl sm:text-6xl">✈</div>
 		<h1 class="text-4xl font-bold tracking-tight text-white sm:text-5xl">CubeTrip</h1>
 		<p class="mt-2 font-mono text-xs tracking-[0.4em] text-airline-amber uppercase">DEPARTURES</p>
-		<p class="mt-4 text-lg text-slate-400 sm:text-xl">Find your next competition</p>
+		<p class="mt-3 text-base text-slate-300 sm:text-lg">
+			Find WCA competitions, compare real flight fares, and check your event schedule
+		</p>
 	</div>
 
 	<!-- Search card -->
-	<div class="hero-card relative w-full max-w-lg">
-		<!-- Settings button -->
-		<button
-			onclick={onOpenSettings}
-			class="absolute -top-10 right-0 cursor-pointer font-mono text-[10px] tracking-widest text-airline-slate-light uppercase transition-colors hover:text-airline-amber"
-		>
-			⚙ SETTINGS
-		</button>
+	<div class="hero-card relative w-full max-w-xl">
+		<!-- Top utility bar -->
+		<div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+			{#if onOpenTutorial}
+				<button
+					type="button"
+					onclick={onOpenTutorial}
+					class="cursor-pointer rounded-lg border border-airline-sky/40 bg-airline-sky/10 px-3 py-1.5 font-mono text-[10px] font-semibold tracking-widest text-airline-sky uppercase transition-colors hover:border-airline-sky hover:bg-airline-sky/20"
+				>
+					? HOW IT WORKS
+				</button>
+			{:else}
+				<span></span>
+			{/if}
+
+			<div class="flex items-center gap-2">
+				{#if savedCount > 0 && onOpenSaved}
+					<button
+						type="button"
+						onclick={onOpenSaved}
+						class="cursor-pointer rounded-lg border border-airline-amber/40 bg-airline-amber/10 px-3 py-1.5 font-mono text-[10px] font-semibold tracking-widest text-airline-amber uppercase transition-colors hover:bg-airline-amber/20"
+					>
+						★ SAVED ({savedCount})
+					</button>
+				{/if}
+				<button
+					type="button"
+					onclick={onOpenSettings}
+					class="cursor-pointer rounded-lg border border-airline-slate/40 bg-airline-navy/60 px-3 py-1.5 font-mono text-[10px] tracking-widest text-airline-slate-light uppercase transition-colors hover:border-airline-amber/50 hover:text-airline-amber"
+				>
+					⚙ SETTINGS
+				</button>
+			</div>
+		</div>
 
 		<div
-			class="rounded-2xl border border-airline-slate/30 bg-airline-navy/80 p-6 shadow-2xl shadow-black/30 backdrop-blur-sm"
+			class="rounded-2xl border border-airline-slate/30 bg-airline-navy/85 p-6 shadow-2xl shadow-black/30 backdrop-blur-sm"
 		>
-			<!-- Home Airport -->
+			<!-- Step 1: Home Airport -->
 			<div class="mb-4">
-				<p
-					id="home-airport-label"
-					class="mb-1.5 font-mono text-[10px] tracking-widest text-airline-amber uppercase"
-				>
-					HOME AIRPORT
-				</p>
+				<div class="mb-1.5 flex items-baseline justify-between gap-2">
+					<p
+						id="home-airport-label"
+						class="font-mono text-[10px] tracking-widest text-airline-amber uppercase"
+					>
+						1 · HOME AIRPORT
+					</p>
+					<span class="font-mono text-[9px] text-slate-400">
+						Optional for browse, required for fares &amp; distance
+					</span>
+				</div>
 				<AirportAutocomplete
 					value={homeAirport}
 					onSelect={handleAirportSelect}
@@ -174,16 +244,14 @@
 				/>
 			</div>
 
-			<!-- Also Search From: multi-origin picker. Visible once primary is set so
-				users in metros like NYC/LA can immediately add LGA, EWR, BUR, etc.
-				before kicking off the search. -->
+			<!-- Also Search From: multi-origin picker -->
 			{#if homeAirport}
 				<div class="mb-5">
 					<div class="mb-1.5 flex items-baseline justify-between gap-2">
 						<p class="font-mono text-[10px] tracking-widest text-airline-amber uppercase">
 							ALSO SEARCH FROM
 						</p>
-						<span class="font-mono text-[9px] text-slate-500">
+						<span class="font-mono text-[9px] text-slate-400">
 							Multi-airport metro? Add nearby origins.
 						</span>
 					</div>
@@ -193,10 +261,9 @@
 					>
 						<span class="font-mono text-[10px] text-airline-sky" aria-hidden="true">ⓘ</span>
 						<p class="font-mono text-[10px] leading-snug text-airline-slate-light">
-							<span class="font-semibold text-airline-sky">New —</span> your primary
-							<span class="font-bold text-airline-amber">{homeAirport}</span> always shows in the main
-							fare slot. Secondaries appear as "Cheaper from …" alternatives only when they undercut it
-							on the same route.
+							Your primary <span class="font-bold text-airline-amber">{homeAirport}</span> anchors the
+							main fare slot; secondaries surface as "Cheaper from …" alternatives when they undercut
+							it.
 						</p>
 					</div>
 
@@ -245,7 +312,7 @@
 						<button
 							type="button"
 							onclick={() => (showAdd = true)}
-							class="cursor-pointer font-mono text-[10px] tracking-widest text-slate-500 uppercase transition-colors hover:text-airline-amber"
+							class="cursor-pointer font-mono text-[10px] tracking-widest text-slate-400 uppercase transition-colors hover:text-airline-amber"
 						>
 							+ ADD ANOTHER AIRPORT
 						</button>
@@ -253,21 +320,36 @@
 				</div>
 			{/if}
 
-			<!-- Weekend quick-selects -->
-			<div class="mb-4 flex gap-2">
+			<!-- Step 2: Travel Dates -->
+			<div class="mb-2 flex items-baseline justify-between gap-2">
+				<p class="font-mono text-[10px] tracking-widest text-airline-amber uppercase">
+					2 · TRAVEL DATES
+				</p>
+				<span class="font-mono text-[9px] text-slate-400">Up to 90 days</span>
+			</div>
+
+			<!-- Weekend & range quick-selects -->
+			<div class="mb-3 flex flex-wrap gap-2">
 				<button
 					type="button"
 					onclick={() => selectWeekend(1)}
-					class="cursor-pointer rounded-full border border-airline-slate/40 px-4 py-1.5 font-mono text-[10px] tracking-wider text-airline-slate-light transition-all hover:border-airline-amber/50 hover:text-airline-amber"
+					class="cursor-pointer rounded-full border border-airline-slate/40 px-3.5 py-1.5 font-mono text-[10px] tracking-wider text-airline-slate-light transition-all hover:border-airline-amber/50 hover:text-airline-amber"
 				>
 					THIS WEEKEND
 				</button>
 				<button
 					type="button"
 					onclick={() => selectWeekend(2)}
-					class="cursor-pointer rounded-full border border-airline-slate/40 px-4 py-1.5 font-mono text-[10px] tracking-wider text-airline-slate-light transition-all hover:border-airline-amber/50 hover:text-airline-amber"
+					class="cursor-pointer rounded-full border border-airline-slate/40 px-3.5 py-1.5 font-mono text-[10px] tracking-wider text-airline-slate-light transition-all hover:border-airline-amber/50 hover:text-airline-amber"
 				>
 					NEXT WEEKEND
+				</button>
+				<button
+					type="button"
+					onclick={selectNext30Days}
+					class="cursor-pointer rounded-full border border-airline-slate/40 px-3.5 py-1.5 font-mono text-[10px] tracking-wider text-airline-slate-light transition-all hover:border-airline-amber/50 hover:text-airline-amber"
+				>
+					NEXT 30 DAYS
 				</button>
 			</div>
 
@@ -276,9 +358,9 @@
 				<div class="flex-1">
 					<label
 						for="hero-start"
-						class="mb-1.5 block font-mono text-[10px] tracking-widest text-airline-amber uppercase"
+						class="mb-1.5 block font-mono text-[10px] tracking-widest text-slate-400 uppercase"
 					>
-						DEPARTURE FROM
+						FROM
 					</label>
 					<input
 						id="hero-start"
@@ -290,9 +372,9 @@
 				<div class="flex-1">
 					<label
 						for="hero-end"
-						class="mb-1.5 block font-mono text-[10px] tracking-widest text-airline-amber uppercase"
+						class="mb-1.5 block font-mono text-[10px] tracking-widest text-slate-400 uppercase"
 					>
-						RETURN BY
+						TO
 					</label>
 					<input
 						id="hero-end"
@@ -305,16 +387,30 @@
 				</div>
 			</div>
 
-			<!-- Travel filters (collapsible) -->
+			<!-- Step 3: Travel & Flight filters (collapsible) -->
 			<div class="mb-5">
 				<button
 					type="button"
 					onclick={() => (showTravelFilters = !showTravelFilters)}
 					aria-expanded={showTravelFilters}
-					class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-airline-slate/40 bg-airline-midnight/60 px-3 py-2 font-mono text-[10px] tracking-widest text-airline-slate-light uppercase transition-colors hover:border-airline-amber/50 hover:text-airline-amber"
+					class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2.5 text-left font-mono text-[10px] tracking-widest uppercase transition-colors
+						{activeFilterTags.length > 0
+						? 'border-airline-amber/50 bg-airline-amber/5 text-airline-amber hover:bg-airline-amber/10'
+						: 'border-airline-slate/40 bg-airline-midnight/60 text-airline-slate-light hover:border-airline-amber/50 hover:text-airline-amber'}"
 				>
-					<span>TRAVEL FILTERS</span>
-					<span class="text-xs">{showTravelFilters ? '−' : '+'}</span>
+					<div class="min-w-0 flex-1">
+						<span class="block">3 · TRAVEL &amp; FLIGHT FILTERS</span>
+						{#if activeFilterTags.length > 0}
+							<span class="mt-0.5 block truncate text-[9px] text-airline-amber/90">
+								{activeFilterTags.join(' · ')}
+							</span>
+						{:else}
+							<span class="mt-0.5 block text-[9px] tracking-normal text-slate-400 normal-case">
+								Same-day arrival/return, max budget, stops, currency, distance &amp; countries
+							</span>
+						{/if}
+					</div>
+					<span class="shrink-0 text-xs">{showTravelFilters ? '−' : '+'}</span>
 				</button>
 				{#if showTravelFilters}
 					<div
@@ -329,6 +425,7 @@
 						<FlightFilters
 							maxPrice={preferences.current.maxPrice}
 							maxStops={preferences.current.maxStops}
+							allowSameDayArrival={preferences.current.allowSameDayArrival}
 							allowSameDayReturn={preferences.current.allowSameDayReturn}
 							currency={preferences.current.currency}
 							onChange={(partial) => preferences.update(partial)}
@@ -379,10 +476,53 @@
 			</button>
 		</div>
 
-		<!-- Subtle hint -->
-		<p class="mt-4 text-center font-mono text-[10px] text-slate-600">
-			Discover WCA competitions you can travel to
-		</p>
+		<!-- Feature signpost grid -->
+		<div class="mt-6 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+			<div
+				class="rounded-xl border border-airline-slate/25 bg-airline-navy/55 px-3.5 py-3 backdrop-blur-sm"
+			>
+				<p class="font-mono text-[10px] font-semibold tracking-wider text-airline-amber uppercase">
+					✈ Multi-Origin &amp; Same-Day
+				</p>
+				<p class="mt-1 text-xs leading-relaxed text-slate-400">
+					Compare nearby metro airports, budget &amp; stop caps, and optional same-day morning
+					arrivals or evening returns.
+				</p>
+			</div>
+			<div
+				class="rounded-xl border border-airline-slate/25 bg-airline-navy/55 px-3.5 py-3 backdrop-blur-sm"
+			>
+				<p class="font-mono text-[10px] font-semibold tracking-wider text-airline-amber uppercase">
+					🧩 Event-Aware Schedules
+				</p>
+				<p class="mt-1 text-xs leading-relaxed text-slate-400">
+					Filter by your events (incl. FTO), unpick rounds per comp, or set a Leave Early time with
+					matching return flights.
+				</p>
+			</div>
+			<div
+				class="rounded-xl border border-airline-slate/25 bg-airline-navy/55 px-3.5 py-3 backdrop-blur-sm"
+			>
+				<p class="font-mono text-[10px] font-semibold tracking-wider text-airline-amber uppercase">
+					🗺 Clustered Map &amp; Drive Radius
+				</p>
+				<p class="mt-1 text-xs leading-relaxed text-slate-400">
+					Spot driveable comps vs. flight deals on the clustered map and open full itineraries from
+					any marker.
+				</p>
+			</div>
+			<div
+				class="rounded-xl border border-airline-slate/25 bg-airline-navy/55 px-3.5 py-3 backdrop-blur-sm"
+			>
+				<p class="font-mono text-[10px] font-semibold tracking-wider text-airline-amber uppercase">
+					★ Saved Trips Shortlist
+				</p>
+				<p class="mt-1 text-xs leading-relaxed text-slate-400">
+					Bookmark candidate competitions across searches with personal notes and last-seen flight
+					prices.
+				</p>
+			</div>
+		</div>
 	</div>
 </main>
 

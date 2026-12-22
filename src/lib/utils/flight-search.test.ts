@@ -1,4 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type { CompFlightData } from '$lib/types';
 import { makeEnrichedCompetition, makeFlightResult } from '$lib/test-utils/fixtures';
 
 vi.mock('./airport-lookup', () => ({
@@ -235,7 +236,9 @@ import {
 	computeTargetReturnDate,
 	selectFilteredFlight,
 	fetchReturnFlights,
-	filterCatchableReturnFlights
+	filterCatchableReturnFlights,
+	retryFailedAirportsForComp,
+	resolveOutboundSegments
 } from './flight-search';
 import { findNearestAirports } from './airport-lookup';
 
@@ -2660,6 +2663,126 @@ describe('fetchFlightsForCompetitions', () => {
 		// Abort did not emit bogus 'error' route events.
 		expect(routeEvents).not.toContain('error');
 	});
+
+	describe('while WCIF details are still loading', () => {
+		const details = (
+			registrationStatus: 'open' | 'closed',
+			scheduleEndTime: string | null = null
+		) => ({
+			onTheSpotRegistration: false,
+			competitorLimit: 100,
+			competitorCount: 20,
+			registrationStatus,
+			scheduleStartTime: null,
+			scheduleEndTime,
+			venueTimezone: null
+		});
+		const comp = (id: string, wcif: ReturnType<typeof details> | null) =>
+			makeEnrichedCompetition({ id, latitude_degrees: 34, longitude_degrees: -118, wcif });
+
+		function run(
+			comps: ReturnType<typeof comp>[],
+			pending: () => boolean,
+			{ skipClosed = false, signal }: { skipClosed?: boolean; signal?: AbortSignal } = {}
+		) {
+			const started: Array<{ id: string; hadDetails: boolean }> = [];
+			const promise = fetchFlightsForCompetitions(
+				comps,
+				['DEN'],
+				new Map(comps.map((c) => [c.id, 2000])),
+				500,
+				vi.fn(),
+				1,
+				undefined,
+				skipClosed,
+				undefined,
+				signal,
+				{
+					detailsPending: pending,
+					getCompOptions: (c) => {
+						started.push({ id: c.id, hadDetails: c.wcif !== null });
+						return {};
+					}
+				}
+			);
+			return { started, promise };
+		}
+
+		beforeEach(() => {
+			vi.useFakeTimers();
+			const flight = makeFlightResult({ origin: 'DEN', destination: 'LAX', price: 199 });
+			global.fetch = vi.fn().mockImplementation(async () => makeFetchResponse([flight]));
+		});
+
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		it('searches comps with details right away and holds the rest until theirs arrive', async () => {
+			let pending = true;
+			const late = comp('Late', null);
+			const { started, promise } = run([late, comp('Ready', details('open'))], () => pending);
+
+			await vi.advanceTimersByTimeAsync(30_000);
+			expect(started).toEqual([{ id: 'Ready', hadDetails: true }]);
+
+			late.wcif = details('open');
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(started[1]).toEqual({ id: 'Late', hadDetails: true });
+
+			pending = false;
+			expect((await promise).size).toBe(2);
+		});
+
+		it('never searches a comp that turns out closed when skipClosed is on', async () => {
+			const late = comp('LateClosed', null);
+			const { started, promise } = run([late, comp('Ready', details('open'))], () => true, {
+				skipClosed: true
+			});
+			await vi.advanceTimersByTimeAsync(2000);
+			late.wcif = details('closed');
+			await vi.advanceTimersByTimeAsync(1000);
+			await promise;
+			expect(started.map((s) => s.id)).toEqual(['Ready']);
+		});
+
+		it('searches a comp that turns out closed last when skipClosed is off', async () => {
+			const lateClosed = comp('LateClosed', null);
+			const lateOpen = comp('LateOpen', null);
+			const { started, promise } = run([lateClosed, lateOpen], () => true);
+			await vi.advanceTimersByTimeAsync(2000);
+			lateClosed.wcif = details('closed');
+			await vi.advanceTimersByTimeAsync(2000);
+			expect(started).toEqual([]);
+			lateOpen.wcif = details('open');
+			await vi.advanceTimersByTimeAsync(1000);
+			await promise;
+			expect(started.map((s) => s.id)).toEqual(['LateOpen', 'LateClosed']);
+		});
+
+		it('still searches comps whose details never arrive once loading ends', async () => {
+			let pending = true;
+			const { started, promise } = run([comp('NoDetails', null)], () => pending);
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(started).toEqual([]);
+			pending = false;
+			await vi.advanceTimersByTimeAsync(1000);
+			await promise;
+			expect(started).toEqual([{ id: 'NoDetails', hadDetails: false }]);
+		});
+
+		it('abort ends the wait immediately', async () => {
+			const controller = new AbortController();
+			const { started, promise } = run([comp('Late', null)], () => true, {
+				signal: controller.signal
+			});
+			await vi.advanceTimersByTimeAsync(1200);
+			controller.abort();
+			await vi.advanceTimersByTimeAsync(0);
+			expect((await promise).size).toBe(0);
+			expect(started).toEqual([]);
+		});
+	});
 });
 
 describe('isFlightLate — event-aware & arrival buffer', () => {
@@ -3311,19 +3434,57 @@ describe('fetchReturnFlights', () => {
 		expect(calledUrl).toContain('maxStops=1');
 		expect(res.flights).toEqual([retFlight]);
 		expect(res.fallbackUrl).toBe('https://flights.google.com/ret');
+		expect(res.roundTripFallbackUrl).toBeNull();
+		expect(res.error).toBeNull();
 	});
 
-	it('preserves fallbackUrl on HTTP error and returns empty flights on abort', async () => {
+	it('forwards outboundDepartDate and skipCache and returns roundTripFallbackUrl when provided', async () => {
+		const retFlight = makeFlightResult({ origin: 'GVA', destination: 'LTN', price: 140 });
+		global.fetch = vi.fn().mockResolvedValue({
+			ok: true,
+			status: 200,
+			json: async () => ({
+				flights: [retFlight],
+				fetchedAt: '2026-11-01T00:00:00Z',
+				fallbackUrl: 'https://flights.google.com/ret-oneway',
+				roundTripFallbackUrl: 'https://flights.google.com/ret-rt'
+			})
+		} as unknown as Response);
+
+		const res = await fetchReturnFlights(
+			'GVA',
+			'LTN',
+			'2026-12-20',
+			'GBP',
+			0,
+			undefined,
+			'2026-12-18',
+			true
+		);
+		const calledUrl = (global.fetch as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
+		expect(calledUrl).toContain('outboundDepartDate=2026-12-18');
+		expect(calledUrl).toContain('nocache=1');
+		expect(res.roundTripFallbackUrl).toBe('https://flights.google.com/ret-rt');
+		expect(res.error).toBeNull();
+	});
+
+	it('preserves fallbackUrl and returns error message on HTTP error and null error on abort', async () => {
 		global.fetch = vi.fn().mockResolvedValue({
 			ok: false,
 			status: 503,
-			json: async () => ({ fallbackUrl: 'https://flights.google.com/fallback' })
+			json: async () => ({
+				fallbackUrl: 'https://flights.google.com/fallback',
+				roundTripFallbackUrl: 'https://flights.google.com/fallback-rt'
+			})
 		} as unknown as Response);
 
 		const errRes = await fetchReturnFlights('LAX', 'DEN', '2026-08-16');
 		expect(errRes).toEqual({
 			flights: [],
-			fallbackUrl: 'https://flights.google.com/fallback'
+			fallbackUrl: 'https://flights.google.com/fallback',
+			roundTripFallbackUrl: 'https://flights.google.com/fallback-rt',
+			pricingMode: 'one-way',
+			error: 'Return flight times are temporarily unavailable.'
 		});
 
 		const controller = new AbortController();
@@ -3336,7 +3497,13 @@ describe('fetchReturnFlights', () => {
 			null,
 			controller.signal
 		);
-		expect(abortRes).toEqual({ flights: [], fallbackUrl: null });
+		expect(abortRes).toEqual({
+			flights: [],
+			fallbackUrl: null,
+			roundTripFallbackUrl: null,
+			pricingMode: 'one-way',
+			error: null
+		});
 	});
 });
 
@@ -3357,5 +3524,676 @@ describe('filterCatchableReturnFlights', () => {
 		// custom 90m buffer: cutoff 16:00 + 90m = 17:30
 		const catchable90 = filterCatchableReturnFlights(flights, '2026-08-16T16:00:00', 90);
 		expect(catchable90.map((f) => f.price)).toEqual([150, 200, 220, 250]);
+	});
+});
+
+describe('allowSameDayArrival', () => {
+	const makeWcif = (scheduleStartTime: string, scheduleEndTime: string, venueTimezone: string) => ({
+		onTheSpotRegistration: false,
+		competitorLimit: 100,
+		competitorCount: 50,
+		registrationStatus: 'open' as const,
+		scheduleStartTime,
+		scheduleEndTime,
+		venueTimezone
+	});
+
+	beforeEach(() => {
+		vi.restoreAllMocks();
+		(findNearestAirports as ReturnType<typeof vi.fn>).mockReturnValue([
+			{
+				airport: {
+					iata: 'CDG',
+					name: 'Charles de Gaulle',
+					latitude: 49.0,
+					longitude: 2.5,
+					city: 'Paris',
+					country: 'FR'
+				},
+				distanceKm: 25
+			}
+		]);
+	});
+
+	it('does not probe comp.start_date (daysBefore=0) when allowSameDayArrival is false/omitted', async () => {
+		const probedDates: string[] = [];
+		global.fetch = vi.fn().mockImplementation((url: string) => {
+			const parsed = new URL(url, 'http://localhost');
+			const departDate = parsed.searchParams.get('departDate')!;
+			probedDates.push(departDate);
+			return Promise.resolve(
+				makeFetchResponse([
+					makeFlightResult({
+						origin: 'LHR',
+						destination: 'CDG',
+						price: 120,
+						arrivalTime: `${departDate}T18:00:00`
+					})
+				])
+			);
+		});
+
+		const comp = makeEnrichedCompetition({
+			start_date: '2026-08-15',
+			end_date: '2026-08-16',
+			wcif: makeWcif('2026-08-15T10:00:00Z', '2026-08-16T16:00:00Z', 'Europe/Paris')
+		});
+
+		const res = await searchFlightsForComp(comp, ['LHR'], 1);
+		expect(probedDates).not.toContain('2026-08-15');
+		expect(probedDates).toContain('2026-08-14');
+		expect(res.primary?.daysBefore).toBe(1);
+	});
+
+	it('probes daysBefore=0 first and selects an in-time morning arrival without widening to day 1 in Mode A', async () => {
+		const probedDates: string[] = [];
+		global.fetch = vi.fn().mockImplementation((url: string) => {
+			const parsed = new URL(url, 'http://localhost');
+			const departDate = parsed.searchParams.get('departDate')!;
+			probedDates.push(departDate);
+			return Promise.resolve(
+				makeFetchResponse([
+					makeFlightResult({
+						origin: 'LHR',
+						destination: 'CDG',
+						price: 95,
+						departureTime: `${departDate}T06:30:00`,
+						arrivalTime: `${departDate}T08:45:00`
+					})
+				])
+			);
+		});
+
+		// Venue starts at 10:30 UTC = 12:30 Europe/Paris; 08:45 + 90m buffer = 10:15 <= 12:30
+		const comp = makeEnrichedCompetition({
+			start_date: '2026-08-15',
+			end_date: '2026-08-16',
+			wcif: makeWcif('2026-08-15T10:30:00Z', '2026-08-16T16:00:00Z', 'Europe/Paris')
+		});
+
+		const res = await searchFlightsForComp(
+			comp,
+			['LHR'],
+			1,
+			false,
+			undefined,
+			undefined,
+			undefined,
+			{
+				allowSameDayArrival: true,
+				arrivalBufferMinutes: 90
+			}
+		);
+
+		expect(probedDates).toEqual(['2026-08-15']);
+		expect(res.primary?.daysBefore).toBe(0);
+		expect(res.primary?.flight.price).toBe(95);
+	});
+
+	it('widens from daysBefore=0 to daysBefore=1 in Mode A when same-day arrival exceeds arrivalBufferMinutes', async () => {
+		const probedDates: string[] = [];
+		global.fetch = vi.fn().mockImplementation((url: string) => {
+			const parsed = new URL(url, 'http://localhost');
+			const departDate = parsed.searchParams.get('departDate')!;
+			probedDates.push(departDate);
+			// Day-0 lands 09:30 (+ 90m = 11:00 > 10:00 Paris start); day-1 lands 19:00 previous evening
+			const arrival = departDate === '2026-08-15' ? '2026-08-15T09:30:00' : '2026-08-14T19:00:00';
+			const price = departDate === '2026-08-15' ? 80 : 140;
+			return Promise.resolve(
+				makeFetchResponse([
+					makeFlightResult({
+						origin: 'LHR',
+						destination: 'CDG',
+						price,
+						arrivalTime: arrival
+					})
+				])
+			);
+		});
+
+		// 08:00Z = 10:00 Europe/Paris
+		const comp = makeEnrichedCompetition({
+			start_date: '2026-08-15',
+			end_date: '2026-08-16',
+			wcif: makeWcif('2026-08-15T08:00:00Z', '2026-08-16T16:00:00Z', 'Europe/Paris')
+		});
+
+		const res = await searchFlightsForComp(
+			comp,
+			['LHR'],
+			1,
+			false,
+			undefined,
+			undefined,
+			undefined,
+			{
+				allowSameDayArrival: true,
+				arrivalBufferMinutes: 90
+			}
+		);
+
+		expect(probedDates).toEqual(['2026-08-15', '2026-08-14']);
+		expect(res.primary?.daysBefore).toBe(1);
+		expect(res.primary?.flight.price).toBe(140);
+	});
+
+	it('does not poison noInventory for daysBefore=1 when a same-day round-trip (daysBefore=0) returns empty', async () => {
+		(findNearestAirports as ReturnType<typeof vi.fn>).mockReturnValue([
+			{
+				airport: {
+					iata: 'ZAG',
+					name: 'Zagreb',
+					latitude: 45.74,
+					longitude: 16.07,
+					city: 'Zagreb',
+					country: 'HR'
+				},
+				distanceKm: 10
+			},
+			{
+				airport: {
+					iata: 'LJU',
+					name: 'Ljubljana',
+					latitude: 46.22,
+					longitude: 14.46,
+					city: 'Ljubljana',
+					country: 'SI'
+				},
+				distanceKm: 126
+			}
+		]);
+
+		const probedRoutes: string[] = [];
+		global.fetch = vi.fn().mockImplementation((url: string) => {
+			const parsed = new URL(url, 'http://localhost');
+			const dest = parsed.searchParams.get('destination')!;
+			const departDate = parsed.searchParams.get('departDate')!;
+			const returnDate = parsed.searchParams.get('returnDate')!;
+			probedRoutes.push(`${dest}:${departDate}:${returnDate}`);
+
+			// No same-day round-trip flights on 2027-01-06 -> 2027-01-06 for ZAG,
+			// but Ryanair flies STN->ZAG the day before (2027-01-05 -> 2027-01-06) for $108.
+			if (dest === 'ZAG' && departDate === '2027-01-05' && returnDate === '2027-01-06') {
+				return Promise.resolve(
+					makeFetchResponse([
+						makeFlightResult({
+							origin: 'STN',
+							destination: 'ZAG',
+							airline: 'Ryanair',
+							stops: 0,
+							price: 108,
+							departureTime: '2027-01-05T10:05:00',
+							arrivalTime: '2027-01-05T13:20:00'
+						})
+					])
+				);
+			}
+			if (dest === 'LJU' && departDate === '2027-01-05') {
+				return Promise.resolve(
+					makeFetchResponse([
+						makeFlightResult({
+							origin: 'STN',
+							destination: 'LJU',
+							airline: 'KLM',
+							stops: 1,
+							price: 294,
+							departureTime: '2027-01-05T06:30:00',
+							arrivalTime: '2027-01-05T12:20:00'
+						})
+					])
+				);
+			}
+			return Promise.resolve(makeFetchResponse([]));
+		});
+
+		// Venue ends 15:00 CET (14:00Z) so allowSameDayReturn picks returnDate = 2027-01-06.
+		const comp = makeEnrichedCompetition({
+			start_date: '2027-01-06',
+			end_date: '2027-01-06',
+			wcif: makeWcif('2027-01-06T08:00:00Z', '2027-01-06T14:00:00Z', 'Europe/Belgrade')
+		});
+
+		const res = await searchFlightsForComp(
+			comp,
+			['STN'],
+			1,
+			false,
+			undefined,
+			undefined,
+			undefined,
+			{
+				allowSameDayArrival: true,
+				allowSameDayReturn: true,
+				arrivalBufferMinutes: 90,
+				departureBufferMinutes: 120
+			}
+		);
+
+		expect(probedRoutes).toContain('ZAG:2027-01-06:2027-01-06');
+		expect(probedRoutes).toContain('ZAG:2027-01-05:2027-01-06');
+		expect(res.primary?.daysBefore).toBe(1);
+		expect(res.primary?.flight.destination).toBe('ZAG');
+		expect(res.primary?.flight.price).toBe(108);
+	});
+});
+
+describe('failedAirports reporting', () => {
+	const wcif = {
+		onTheSpotRegistration: false,
+		competitorLimit: 90,
+		competitorCount: 40,
+		registrationStatus: 'open' as const,
+		scheduleStartTime: '2027-01-02T14:00:00Z',
+		scheduleEndTime: '2027-01-03T22:00:00Z',
+		venueTimezone: 'America/Chicago'
+	};
+
+	beforeEach(() => {
+		vi.restoreAllMocks();
+		(findNearestAirports as ReturnType<typeof vi.fn>).mockReturnValue([
+			{
+				airport: {
+					iata: 'MSP',
+					name: 'Minneapolis-Saint Paul',
+					latitude: 44.88,
+					longitude: -93.22,
+					city: 'Minneapolis',
+					country: 'US'
+				},
+				distanceKm: 15
+			},
+			{
+				airport: {
+					iata: 'EAU',
+					name: 'Chippewa Valley Regional',
+					latitude: 44.87,
+					longitude: -91.48,
+					city: 'Eau Claire',
+					country: 'US'
+				},
+				distanceKm: 135
+			}
+		]);
+	});
+
+	it('records closer errored airports in failedAirports when routing to a farther airport', async () => {
+		global.fetch = vi.fn().mockImplementation((url: string) => {
+			const parsed = new URL(url, 'http://localhost');
+			const dest = parsed.searchParams.get('destination')!;
+			if (dest === 'MSP') {
+				return Promise.resolve({
+					ok: false,
+					status: 503,
+					json: async () => ({ fallbackUrl: 'https://flights.google.com/den-msp' })
+				} as unknown as Response);
+			}
+			if (dest === 'EAU') {
+				return Promise.resolve(
+					makeFetchResponse([
+						makeFlightResult({
+							origin: 'DEN',
+							destination: 'EAU',
+							price: 639,
+							departureTime: '2027-01-01T20:57:00',
+							arrivalTime: '2027-01-02T08:00:00'
+						})
+					])
+				);
+			}
+			return Promise.resolve(makeFetchResponse([]));
+		});
+
+		const comp = makeEnrichedCompetition({
+			start_date: '2027-01-02',
+			end_date: '2027-01-03',
+			wcif
+		});
+
+		const res = await searchFlightsForComp(comp, ['DEN'], 1);
+		expect(res.primary?.flight.destination).toBe('EAU');
+		expect(res.nearestAirportIata).toBe('MSP');
+		expect(res.failedAirports).toEqual([
+			{
+				origin: 'DEN',
+				destination: 'MSP',
+				fallbackUrl: 'https://flights.google.com/den-msp',
+				daysBefore: [1]
+			}
+		]);
+	});
+
+	it('omits an airport from failedAirports if another probed day succeeded for the same route', async () => {
+		global.fetch = vi.fn().mockImplementation((url: string) => {
+			const parsed = new URL(url, 'http://localhost');
+			const dest = parsed.searchParams.get('destination')!;
+			const depart = parsed.searchParams.get('departDate')!;
+			if (dest === 'MSP' && depart === '2027-01-01') {
+				return Promise.resolve({
+					ok: false,
+					status: 503,
+					json: async () => ({ fallbackUrl: 'https://flights.google.com/den-msp-d1' })
+				} as unknown as Response);
+			}
+			if (dest === 'MSP' && depart === '2026-12-31') {
+				return Promise.resolve(
+					makeFetchResponse([
+						makeFlightResult({
+							origin: 'DEN',
+							destination: 'MSP',
+							price: 201,
+							departureTime: '2026-12-31T10:00:00',
+							arrivalTime: '2026-12-31T13:30:00'
+						})
+					])
+				);
+			}
+			return Promise.resolve(makeFetchResponse([]));
+		});
+
+		const comp = makeEnrichedCompetition({
+			start_date: '2027-01-02',
+			end_date: '2027-01-03',
+			wcif
+		});
+
+		const res = await searchFlightsForComp(comp, ['DEN'], 2);
+		expect(res.primary?.flight.destination).toBe('MSP');
+		expect(res.failedAirports).toBeUndefined();
+	});
+});
+
+describe('retryFailedAirportsForComp', () => {
+	const wcif = {
+		onTheSpotRegistration: false,
+		competitorLimit: 90,
+		competitorCount: 40,
+		registrationStatus: 'open' as const,
+		scheduleStartTime: '2027-01-02T14:00:00Z',
+		scheduleEndTime: '2027-01-03T22:00:00Z',
+		venueTimezone: 'America/Chicago'
+	};
+	const comp = makeEnrichedCompetition({
+		start_date: '2027-01-02',
+		end_date: '2027-01-03',
+		wcif
+	});
+
+	beforeEach(() => {
+		vi.restoreAllMocks();
+		(findNearestAirports as ReturnType<typeof vi.fn>).mockReturnValue([
+			{
+				airport: {
+					iata: 'MSP',
+					name: 'Minneapolis-Saint Paul',
+					latitude: 44.88,
+					longitude: -93.22,
+					city: 'Minneapolis',
+					country: 'US'
+				},
+				distanceKm: 15
+			},
+			{
+				airport: {
+					iata: 'EAU',
+					name: 'Chippewa Valley Regional',
+					latitude: 44.87,
+					longitude: -91.48,
+					city: 'Eau Claire',
+					country: 'US'
+				},
+				distanceKm: 135
+			}
+		]);
+	});
+
+	function makeEauFlight() {
+		return {
+			flight: makeFlightResult({
+				origin: 'DEN',
+				destination: 'EAU',
+				price: 639,
+				departureTime: '2027-01-01T20:57:00',
+				arrivalTime: '2027-01-02T08:00:00'
+			}),
+			fetchedAt: '2027-01-01T00:00:00Z',
+			fallbackUrl: 'https://flights.google.com/den-eau',
+			daysBefore: 1
+		};
+	}
+
+	it('retries only failed MSP (not EAU), promotes MSP to primary, and keeps EAU in itineraries', async () => {
+		const requestedDests: string[] = [];
+		global.fetch = vi.fn().mockImplementation((url: string) => {
+			const parsed = new URL(url, 'http://localhost');
+			requestedDests.push(parsed.searchParams.get('destination')!);
+			expect(parsed.searchParams.get('nocache')).toBe('1');
+			return Promise.resolve(
+				makeFetchResponse([
+					makeFlightResult({
+						origin: 'DEN',
+						destination: 'MSP',
+						airline: 'Frontier',
+						price: 201,
+						departureTime: '2027-01-01T21:40:00',
+						arrivalTime: '2027-01-02T01:00:00'
+					})
+				])
+			);
+		});
+
+		const eau = makeEauFlight();
+		const existing: CompFlightData = {
+			primary: eau,
+			cheaperAlt: null,
+			cheaperFromAlt: null,
+			fallbackUrl: eau.fallbackUrl,
+			nearestAirportIata: 'MSP',
+			failedAirports: [
+				{
+					origin: 'DEN',
+					destination: 'MSP',
+					fallbackUrl: 'https://flights.google.com/den-msp',
+					daysBefore: [1]
+				}
+			],
+			itineraries: [eau],
+			returnDateUsed: '2027-01-03',
+			currency: 'USD'
+		};
+
+		const merged = await retryFailedAirportsForComp(comp, existing, ['DEN']);
+		expect(requestedDests).toEqual(['MSP']);
+		expect(merged.primary?.flight.destination).toBe('MSP');
+		expect(merged.primary?.flight.price).toBe(201);
+		expect(merged.nearestAirportIata).toBeUndefined();
+		expect(merged.failedAirports).toBeUndefined();
+		expect(merged.itineraries?.map((i) => i.flight.destination)).toEqual(['MSP', 'EAU']);
+	});
+
+	it('preserves existing EAU flight and keeps MSP in failedAirports when MSP still fails', async () => {
+		global.fetch = vi.fn().mockResolvedValue({
+			ok: false,
+			status: 503,
+			json: async () => ({ fallbackUrl: 'https://flights.google.com/den-msp-retry' })
+		} as unknown as Response);
+
+		const eau = makeEauFlight();
+		const existing: CompFlightData = {
+			primary: eau,
+			cheaperAlt: null,
+			cheaperFromAlt: null,
+			fallbackUrl: eau.fallbackUrl,
+			nearestAirportIata: 'MSP',
+			failedAirports: [
+				{
+					origin: 'DEN',
+					destination: 'MSP',
+					fallbackUrl: 'https://flights.google.com/den-msp',
+					daysBefore: [1]
+				}
+			],
+			itineraries: [eau],
+			returnDateUsed: '2027-01-03',
+			currency: 'USD'
+		};
+
+		const merged = await retryFailedAirportsForComp(comp, existing, ['DEN']);
+		expect(merged.primary?.flight.destination).toBe('EAU');
+		expect(merged.primary?.flight.price).toBe(639);
+		expect(merged.failedAirports).toEqual([
+			{
+				origin: 'DEN',
+				destination: 'MSP',
+				fallbackUrl: 'https://flights.google.com/den-msp-retry',
+				daysBefore: [1]
+			}
+		]);
+	});
+
+	it('clears MSP from failedAirports if retry confirms empty inventory while keeping EAU', async () => {
+		global.fetch = vi.fn().mockResolvedValue(makeFetchResponse([]));
+
+		const eau = makeEauFlight();
+		const existing: CompFlightData = {
+			primary: eau,
+			cheaperAlt: null,
+			cheaperFromAlt: null,
+			fallbackUrl: eau.fallbackUrl,
+			nearestAirportIata: 'MSP',
+			failedAirports: [
+				{
+					origin: 'DEN',
+					destination: 'MSP',
+					fallbackUrl: 'https://flights.google.com/den-msp',
+					daysBefore: [1]
+				},
+				{
+					origin: 'DEN',
+					destination: 'RST',
+					fallbackUrl: 'https://flights.google.com/den-rst',
+					daysBefore: [1]
+				}
+			],
+			itineraries: [eau],
+			returnDateUsed: '2027-01-03',
+			currency: 'USD'
+		};
+
+		const merged = await retryFailedAirportsForComp(comp, existing, ['DEN'], {
+			probes: [existing.failedAirports![0]]
+		});
+		expect(global.fetch).toHaveBeenCalledTimes(1);
+		expect(merged.primary?.flight.destination).toBe('EAU');
+		// Retried MSP confirmed empty so removed; untouched RST stays in failedAirports
+		expect(merged.failedAirports).toEqual([existing.failedAirports![1]]);
+	});
+
+	it('returns existing untouched without fetching if AbortSignal is already aborted', async () => {
+		global.fetch = vi.fn();
+		const eau = makeEauFlight();
+		const existing: CompFlightData = {
+			primary: eau,
+			cheaperAlt: null,
+			cheaperFromAlt: null,
+			fallbackUrl: eau.fallbackUrl,
+			failedAirports: [
+				{
+					origin: 'DEN',
+					destination: 'MSP',
+					fallbackUrl: 'https://flights.google.com/den-msp',
+					daysBefore: [1]
+				}
+			],
+			itineraries: [eau],
+			returnDateUsed: '2027-01-03',
+			currency: 'USD'
+		};
+
+		const ac = new AbortController();
+		ac.abort();
+		const merged = await retryFailedAirportsForComp(comp, existing, ['DEN'], {
+			signal: ac.signal
+		});
+		expect(global.fetch).not.toHaveBeenCalled();
+		expect(merged).toBe(existing);
+	});
+});
+
+describe('paired round-trip return flights & segment hydration', () => {
+	it('passes serialized outboundSegments and returns round-trip-total pricingMode', async () => {
+		let requestedUrl = '';
+		global.fetch = vi.fn().mockImplementation((url: string) => {
+			requestedUrl = url;
+			return Promise.resolve({
+				ok: true,
+				json: async () => ({
+					flights: [
+						makeFlightResult({
+							origin: 'DAY',
+							destination: 'COS',
+							price: 586,
+							departureTime: '2026-12-21T05:40:00',
+							arrivalTime: '2026-12-21T10:56:00'
+						})
+					],
+					fallbackUrl: 'https://flights.google.com/ret-ow',
+					roundTripFallbackUrl: 'https://flights.google.com/ret-rt',
+					pricingMode: 'round-trip-total'
+				})
+			} as unknown as Response);
+		});
+
+		const segments = [
+			{ from: 'COS', to: 'DEN', date: '2026-12-19', airline: 'UA', flightNumber: '4642' },
+			{ from: 'DEN', to: 'DAY', date: '2026-12-19', airline: 'UA', flightNumber: '1234' }
+		];
+		const res = await fetchReturnFlights(
+			'DAY',
+			'COS',
+			'2026-12-21',
+			'USD',
+			null,
+			undefined,
+			'2026-12-19',
+			false,
+			segments
+		);
+
+		const parsed = new URL(requestedUrl, 'http://localhost');
+		expect(parsed.searchParams.get('outboundDepartDate')).toBe('2026-12-19');
+		expect(parsed.searchParams.get('outboundSegments')).toBe(
+			'COS.DEN.2026-12-19.UA.4642,DEN.DAY.2026-12-19.UA.1234'
+		);
+		expect(res.pricingMode).toBe('round-trip-total');
+		expect(res.flights[0].price).toBe(586);
+	});
+
+	it('resolveOutboundSegments re-fetches round-trip outbound to hydrate legacy flights without segments', async () => {
+		const target = makeFlightResult({
+			origin: 'COS',
+			destination: 'DAY',
+			airline: 'United',
+			stops: 1,
+			price: 589,
+			departureTime: '2026-12-19T15:12:00',
+			arrivalTime: '2026-12-19T22:39:00'
+		});
+		const hydratedSegs = [
+			{ from: 'COS', to: 'DEN', date: '2026-12-19', airline: 'UA', flightNumber: '4642' },
+			{ from: 'DEN', to: 'DAY', date: '2026-12-19', airline: 'UA', flightNumber: '1234' }
+		];
+
+		global.fetch = vi.fn().mockResolvedValue(
+			makeFetchResponse([
+				{
+					...target,
+					price: 586,
+					segments: hydratedSegs
+				}
+			])
+		);
+
+		const resolved = await resolveOutboundSegments(target, '2026-12-19', '2026-12-21');
+		expect(resolved.segments).toEqual(hydratedSegs);
 	});
 });

@@ -25,6 +25,7 @@ function getNextUserAgent(): string {
 }
 
 import { delay } from '$lib/utils/delay';
+import { logger } from '$lib/server/logger';
 
 const MAX_RETRIES = 3;
 // 400ms base (→ 400, 800 between attempts) instead of 1000 (→ 1000, 2000).
@@ -33,6 +34,13 @@ const MAX_RETRIES = 3;
 // Sustained upstream failures are handled separately by the per-route failure
 // cache and the request queue's exponential backoff.
 const RETRY_BASE_MS = 400;
+
+// Google intermittently answers a search with HTTP 200 but redirects to a
+// "Verifying..." page (/sgsync) that has no flight data. Measured 2026-12:
+// ~10-20% of requests, regardless of User-Agent, and the same request normally
+// succeeds after a short wait. We only wait and ask again; if every retry is
+// also held we give up and let the caller report a transient failure.
+const VERIFICATION_RETRY_DELAYS_MS = [1500, 3000, 4500];
 
 class FlightFetchError extends Error {
 	constructor(
@@ -44,9 +52,28 @@ class FlightFetchError extends Error {
 	}
 }
 
+function requestFlightPage(url: string, userAgent: string): Promise<Response> {
+	return fetch(url, {
+		headers: {
+			'User-Agent': userAgent,
+			Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+			'Accept-Language': 'en-US,en;q=0.9',
+			'Accept-Encoding': 'gzip, deflate, br',
+			'Cache-Control': 'no-cache',
+			Pragma: 'no-cache'
+		},
+		signal: AbortSignal.timeout(15_000)
+	});
+}
+
+function isVerificationPage(res: Response): boolean {
+	return res.url?.includes('/sgsync') ?? false;
+}
+
 /**
  * Fetch the Google Flights search page HTML for a given tfs parameter.
- * Includes User-Agent rotation and retry with exponential backoff.
+ * Includes User-Agent rotation, retry with exponential backoff, and a separate
+ * retry budget for Google's intermittent verification page.
  */
 export async function fetchFlightPage(tfsParam: string, currency = 'USD'): Promise<string> {
 	const url = `https://www.google.com/travel/flights/search?tfs=${encodeURIComponent(tfsParam)}&hl=en&curr=${encodeURIComponent(currency)}`;
@@ -60,17 +87,24 @@ export async function fetchFlightPage(tfsParam: string, currency = 'USD'): Promi
 		}
 
 		try {
-			const res = await fetch(url, {
-				headers: {
-					'User-Agent': getNextUserAgent(),
-					Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-					'Accept-Language': 'en-US,en;q=0.9',
-					'Accept-Encoding': 'gzip, deflate, br',
-					'Cache-Control': 'no-cache',
-					Pragma: 'no-cache'
-				},
-				signal: AbortSignal.timeout(15_000)
-			});
+			const userAgent = getNextUserAgent();
+			let res = await requestFlightPage(url, userAgent);
+
+			for (const [i, waitMs] of VERIFICATION_RETRY_DELAYS_MS.entries()) {
+				if (!isVerificationPage(res)) break;
+				logger.warn({ retry: i + 1, waitMs }, 'Google Flights verification page, retrying');
+				await res.body?.cancel();
+				await delay(waitMs);
+				res = await requestFlightPage(url, userAgent);
+			}
+
+			if (isVerificationPage(res)) {
+				lastError = new FlightFetchError(
+					res.status,
+					'Google Flights kept returning its verification page'
+				);
+				break;
+			}
 
 			if (!res.ok) {
 				lastError = new FlightFetchError(

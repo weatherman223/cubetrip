@@ -2,7 +2,7 @@ import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { fetchWCIF, WCAApiError } from '$lib/server/wca';
 import type { WCIFPublicData } from '$lib/server/wca/types';
-import { getCache, setCache, TTL } from '$lib/server/cache';
+import { getCache, setCache, deleteCache, TTL } from '$lib/server/cache';
 import { logger } from '$lib/server/logger';
 import { apiError } from '$lib/server/api-errors';
 
@@ -39,9 +39,23 @@ export const GET: RequestHandler = async ({ params, url }) => {
 
 	try {
 		const wcif = await fetchWCIF(id, skipCache);
+		deleteCache(failKey);
 		return json({ wcif });
 	} catch (err) {
 		if (err instanceof WCAApiError) {
+			if (err.status === 429) {
+				const retryAfter = String(
+					Math.max(2, Math.min(60, Math.ceil(err.retryAfterSeconds ?? 15)))
+				);
+				logger.warn({ id, retryAfter }, 'WCA API rate-limited fetching WCIF');
+				return apiError(
+					'RATE_LIMITED',
+					'WCA API rate limit reached, retry shortly',
+					429,
+					undefined,
+					{ 'Retry-After': retryAfter }
+				);
+			}
 			logger.error({ err }, 'WCA API error fetching WCIF');
 			setCache(failKey, true, TTL.WCIF_FAILURE);
 			return apiError('UPSTREAM_UNAVAILABLE', 'WCA API temporarily unavailable', 502);

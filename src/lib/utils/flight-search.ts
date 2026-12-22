@@ -1,11 +1,14 @@
 import type { EnrichedCompetition } from '$lib/server/wca/types';
-import type { FlightResult, FlightSearchResult } from '$lib/server/flights/types';
-import type { AirportFlight, CompFlightData } from '$lib/types';
+import type { FlightResult, FlightSearchResult, FlightSegmentRef } from '$lib/server/flights/types';
+import type { AirportFlight, CompFlightData, FailedAirportProbe } from '$lib/types';
 import { findNearestAirports } from './airport-lookup';
 import { addMinutesToLocal, computeEffectiveWindow, getMissedEvents } from './enrich-wcif';
+import { serializeSegmentsParam } from './flight-segments';
 
 interface FlightApiResponse extends FlightSearchResult {
 	fallbackUrl?: string;
+	roundTripFallbackUrl?: string;
+	pricingMode?: 'round-trip-total' | 'one-way';
 }
 
 /**
@@ -106,6 +109,7 @@ export interface FlightSearchOptions {
 	maxStops?: number | null;
 	activeEvents?: string[];
 	leaveEarlyLocal?: string | null;
+	allowSameDayArrival?: boolean;
 	allowSameDayReturn?: boolean;
 	arrivalBufferMinutes?: number;
 	departureBufferMinutes?: number;
@@ -113,6 +117,11 @@ export interface FlightSearchOptions {
 		activeEvents?: string[];
 		leaveEarlyLocal?: string | null;
 	};
+	/**
+	 * True while WCIF details are still loading. Competitions without details then
+	 * wait their turn instead of being searched without a schedule or status.
+	 */
+	detailsPending?: () => boolean;
 }
 
 /**
@@ -195,13 +204,20 @@ function isAbortError(err: unknown, signal?: AbortSignal): boolean {
 
 type FlightApiFetchOutcome =
 	| { ok: true; data: FlightApiResponse }
-	| { ok: false; aborted: boolean; fallbackUrl: string | null };
+	| {
+			ok: false;
+			aborted: boolean;
+			fallbackUrl: string | null;
+			roundTripFallbackUrl?: string | null;
+	  };
 
 function buildFlightsApiUrl(params: {
 	origin: string;
 	destination: string;
 	departDate: string;
 	returnDate?: string;
+	outboundDepartDate?: string;
+	outboundSegments?: FlightSegmentRef[];
 	skipCache?: boolean;
 	currency?: string;
 	maxStops?: number | null;
@@ -213,6 +229,14 @@ function buildFlightsApiUrl(params: {
 	];
 	if (params.returnDate) {
 		parts.push(`returnDate=${encodeURIComponent(params.returnDate)}`);
+	}
+	if (params.outboundDepartDate) {
+		parts.push(`outboundDepartDate=${encodeURIComponent(params.outboundDepartDate)}`);
+	}
+	if (params.outboundSegments && params.outboundSegments.length > 0) {
+		parts.push(
+			`outboundSegments=${encodeURIComponent(serializeSegmentsParam(params.outboundSegments))}`
+		);
 	}
 	if (params.skipCache) {
 		parts.push('nocache=1');
@@ -236,7 +260,9 @@ async function fetchFlightsApi(url: string, signal?: AbortSignal): Promise<Fligh
 			return { ok: false, aborted: true, fallbackUrl: null };
 		}
 		try {
-			const res = await (signal ? fetch(url, { signal }) : fetch(url));
+			// Low priority: browsers allow ~6 connections per host, and slow flight
+			// lookups would otherwise hold up the quick WCIF requests behind them.
+			const res = await fetch(url, { signal, priority: 'low' });
 			if (res.status === 429 && attempt < MAX_429_RETRIES) {
 				const delayMs = parseRetryAfterMs(res.headers);
 				const slept = await abortableSleep(delayMs, signal);
@@ -248,7 +274,7 @@ async function fetchFlightsApi(url: string, signal?: AbortSignal): Promise<Fligh
 			if (!res.ok) {
 				// 503 SCRAPE_UNAVAILABLE bodies still carry the Google Flights deep
 				// link (apiError extra) — keep it so the fallback link can render.
-				let body: { fallbackUrl?: string } | null = null;
+				let body: { fallbackUrl?: string; roundTripFallbackUrl?: string } | null = null;
 				try {
 					body = await res.json();
 				} catch {
@@ -257,7 +283,12 @@ async function fetchFlightsApi(url: string, signal?: AbortSignal): Promise<Fligh
 				if (signal?.aborted) {
 					return { ok: false, aborted: true, fallbackUrl: null };
 				}
-				return { ok: false, aborted: false, fallbackUrl: body?.fallbackUrl ?? null };
+				return {
+					ok: false,
+					aborted: false,
+					fallbackUrl: body?.fallbackUrl ?? null,
+					roundTripFallbackUrl: body?.roundTripFallbackUrl ?? null
+				};
 			}
 			const data: FlightApiResponse = await res.json();
 			if (signal?.aborted) {
@@ -379,6 +410,7 @@ const MIN_DAYS_BEFORE = 1;
 const MAX_DAYS_BEFORE = 7;
 const MAX_CONCURRENT_COMPS = 5;
 const MAX_RETAINED_ITINERARIES = 12;
+const DETAILS_POLL_MS = 500;
 
 interface DayResult {
 	daysBefore: number;
@@ -403,8 +435,10 @@ async function searchSingleDay(
 	skipCache: boolean,
 	// Destinations the caller has proven empty on prior day searches within this
 	// comp. We skip them before even issuing a request. Populated by this call
-	// too — every destination that returns NO_INVENTORY is added so later day
-	// iterations don't re-scrape it.
+	// when a multi-day pre-comp search (daysBefore >= MIN_DAYS_BEFORE and
+	// departDate !== returnDate) returns empty — we never record noInventory
+	// for same-day probes (daysBefore === 0 or departDate === returnDate) since
+	// many routes lack same-day round-trips or operate only on certain days.
 	noInventory?: Set<string>,
 	onRouteEvent?: OnRouteEvent,
 	ctx?: RouteContext,
@@ -416,12 +450,18 @@ async function searchSingleDay(
 		activeEvents?: string[];
 		arrivalBufferMinutes?: number;
 	}
-): Promise<{ dayResult: DayResult | null; fallbackUrl: string | null }> {
+): Promise<{
+	dayResult: DayResult | null;
+	fallbackUrl: string | null;
+	failedProbes: FailedAirportProbe[];
+}> {
 	let searched = 0;
 	const rawResults: AirportFlight[] = [];
 	const dayItineraries: AirportFlight[] = [];
+	const failedProbes: FailedAirportProbe[] = [];
 	let fallbackUrl: string | null = null;
 	let chunksSinceFirstHit = 0;
+	const canRecordNoInventory = daysBefore >= MIN_DAYS_BEFORE && departDate !== returnDate;
 
 	while (searched < allNearby.length) {
 		if (signal?.aborted) break;
@@ -452,11 +492,19 @@ async function searchSingleDay(
 		for (let i = 0; i < results.length; i++) {
 			const r = results[i];
 			if (r.kind === 'empty') {
-				noInventory?.add(chunk[i].airport.iata);
+				if (canRecordNoInventory) {
+					noInventory?.add(chunk[i].airport.iata);
+				}
 				if (!fallbackUrl) fallbackUrl = r.fallbackUrl;
 			} else if (r.kind === 'error') {
-				// Transient — do NOT mark the destination as no-inventory, but do
-				// keep the deep link so an all-failed search still renders one.
+				// Transient — do NOT mark the destination as no-inventory, keep deep
+				// link, and record the failed probe so the UI can warn & ask to refresh.
+				failedProbes.push({
+					origin: homeAirport,
+					destination: chunk[i].airport.iata,
+					fallbackUrl: r.fallbackUrl,
+					daysBefore: [daysBefore]
+				});
 				if (!fallbackUrl) fallbackUrl = r.fallbackUrl;
 			} else {
 				rawResults.push(r.result);
@@ -481,11 +529,11 @@ async function searchSingleDay(
 	}
 
 	if (signal?.aborted) {
-		return { dayResult: null, fallbackUrl: null };
+		return { dayResult: null, fallbackUrl: null, failedProbes: [] };
 	}
 
 	if (rawResults.length === 0) {
-		return { dayResult: null, fallbackUrl };
+		return { dayResult: null, fallbackUrl, failedProbes };
 	}
 
 	const primary = rawResults[0];
@@ -508,7 +556,8 @@ async function searchSingleDay(
 
 	return {
 		dayResult: { daysBefore, primary, cheaperAlt, nearestAirportIata, itineraries: dayItineraries },
-		fallbackUrl
+		fallbackUrl,
+		failedProbes
 	};
 }
 
@@ -589,9 +638,34 @@ export async function searchFlightsForComp(
 	}));
 
 	const allResults: OriginDayResult[] = [];
+	const allFailedProbes: FailedAirportProbe[] = [];
 	let globalFallbackUrl: string | null = null;
 	const recordFallback = (url: string | null) => {
 		if (!globalFallbackUrl && url) globalFallbackUrl = url;
+	};
+
+	const buildFailedAirports = (succeededRoutes?: Set<string>): FailedAirportProbe[] => {
+		const byRoute = new Map<string, FailedAirportProbe>();
+		for (const p of allFailedProbes) {
+			const key = `${p.origin}:${p.destination}`;
+			if (succeededRoutes?.has(key)) continue;
+			const existing = byRoute.get(key);
+			if (!existing) {
+				byRoute.set(key, {
+					...p,
+					daysBefore: p.daysBefore ? [...p.daysBefore] : undefined
+				});
+			} else {
+				if (!existing.fallbackUrl && p.fallbackUrl) {
+					existing.fallbackUrl = p.fallbackUrl;
+				}
+				if (p.daysBefore) {
+					const merged = new Set([...(existing.daysBefore ?? []), ...p.daysBefore]);
+					existing.daysBefore = Array.from(merged).sort((a, b) => a - b);
+				}
+			}
+		}
+		return Array.from(byRoute.values());
 	};
 
 	// The slider has two modes.
@@ -606,16 +680,18 @@ export async function searchFlightsForComp(
 	// 5 airports in parallel. Parallelising origins or days on top of that would
 	// burst `origins * days * 5` concurrent requests per comp into the queue and
 	// cascade 429s at weekend scale (the same hang bug we fixed for days alone).
+	const startDay = options?.allowSameDayArrival ? 0 : MIN_DAYS_BEFORE;
 	const maxDay = userMax === MIN_DAYS_BEFORE ? MAX_DAYS_BEFORE : userMax;
+	const totalProgressDays = userMax - startDay + 1;
 	// onDayProgress is only meaningful in mode B: mode A early-exits as soon as the
 	// first in-time day is found, so its progress ceiling isn't known up front.
 	const emitProgress = onDayProgress && userMax >= 2;
-	for (let daysBefore = MIN_DAYS_BEFORE; daysBefore <= maxDay; daysBefore++) {
+	for (let daysBefore = startDay; daysBefore <= maxDay; daysBefore++) {
 		if (signal?.aborted) break;
 		const thisDayResults: OriginDayResult[] = [];
 		for (const cfg of originConfigs) {
 			if (signal?.aborted) break;
-			const { dayResult, fallbackUrl } = await searchSingleDay(
+			const { dayResult, fallbackUrl, failedProbes } = await searchSingleDay(
 				cfg.allNearby,
 				cfg.origin,
 				shiftDate(comp.start_date, -daysBefore),
@@ -631,6 +707,7 @@ export async function searchFlightsForComp(
 			);
 			if (signal?.aborted) break;
 			recordFallback(fallbackUrl);
+			if (failedProbes.length > 0) allFailedProbes.push(...failedProbes);
 			if (dayResult) thisDayResults.push({ ...dayResult, origin: cfg.origin });
 		}
 		if (signal?.aborted) break;
@@ -650,14 +727,15 @@ export async function searchFlightsForComp(
 					!isFlightLate(r.primary.flight, comp, r.daysBefore, lateOptions)
 			);
 			if (primaryInTime) break;
-			// Mode A day-1 guard: if NO origin produced any result on day-1 (server
-			// error, empty scrape, failure cache across the board), do NOT widen —
-			// otherwise a stale day-2 success cache would pop up as "LEAVES 2 DAYS
-			// BEFORE" even though the user has the slider at 1.
-			if (daysBefore === MIN_DAYS_BEFORE && thisDayResults.length === 0) break;
+			// Mode A day-1 guard: if NO origin produced any result through day 1
+			// (server error, empty scrape, failure cache across the board), do NOT widen
+			// — otherwise a stale day-2 success cache would pop up as "LEAVES 2 DAYS
+			// BEFORE" even though the user has the slider at 1. (When allowSameDayArrival
+			// is enabled, day 0 empty still gets a chance on day 1 before bailing.)
+			if (daysBefore === MIN_DAYS_BEFORE && allResults.length === 0) break;
 		}
 
-		if (emitProgress) onDayProgress(daysBefore, userMax);
+		if (emitProgress) onDayProgress(daysBefore - startDay + 1, totalProgressDays);
 	}
 
 	if (signal?.aborted) {
@@ -673,11 +751,13 @@ export async function searchFlightsForComp(
 	}
 
 	if (allResults.length === 0) {
+		const failedAirports = buildFailedAirports();
 		return {
 			primary: null,
 			cheaperAlt: null,
 			cheaperFromAlt: null,
 			fallbackUrl: globalFallbackUrl,
+			...(failedAirports.length > 0 ? { failedAirports } : {}),
 			itineraries: [],
 			returnDateUsed: returnDate,
 			currency
@@ -776,12 +856,222 @@ export async function searchFlightsForComp(
 			)
 			.sort((a, b) => a.flight.price - b.flight.price)[0] ?? null;
 
+	const succeededRoutes = new Set<string>();
+	for (const item of deduped.values()) {
+		succeededRoutes.add(`${item.flight.origin}:${item.flight.destination}`);
+	}
+	const failedAirports = buildFailedAirports(succeededRoutes);
+
 	return {
 		primary: chosen.primary,
 		cheaperAlt,
 		cheaperFromAlt,
 		fallbackUrl: chosen.primary.fallbackUrl ?? globalFallbackUrl,
 		nearestAirportIata: chosen.nearestAirportIata,
+		...(failedAirports.length > 0 ? { failedAirports } : {}),
+		itineraries,
+		returnDateUsed: returnDate,
+		currency
+	};
+}
+
+/**
+ * Re-probe ONLY the failed route(s) for a competition (sequentially with skipCache=true)
+ * and merge recovered itineraries into `existing` without wiping already-loaded routes.
+ */
+export async function retryFailedAirportsForComp(
+	comp: EnrichedCompetition,
+	existing: CompFlightData,
+	homeAirports: string[],
+	options?: FlightSearchOptions & {
+		probes?: FailedAirportProbe[];
+		signal?: AbortSignal;
+	}
+): Promise<CompFlightData> {
+	const probesToRetry = options?.probes ?? existing.failedAirports ?? [];
+	if (probesToRetry.length === 0 || options?.signal?.aborted) return existing;
+
+	const perComp = options?.getCompOptions?.(comp);
+	const activeEvents = perComp?.activeEvents ?? options?.activeEvents;
+	const leaveEarlyLocal =
+		perComp?.leaveEarlyLocal !== undefined ? perComp.leaveEarlyLocal : options?.leaveEarlyLocal;
+	const currency = existing.currency || options?.currency?.toUpperCase() || 'USD';
+	const returnDate =
+		existing.returnDateUsed ||
+		computeTargetReturnDate(comp, {
+			activeEvents,
+			leaveEarlyLocal,
+			allowSameDayReturn: options?.allowSameDayReturn,
+			departureBufferMinutes: options?.departureBufferMinutes
+		});
+
+	const lateOptions = {
+		activeEvents,
+		arrivalBufferMinutes: options?.arrivalBufferMinutes
+	};
+	const fetchOptions = {
+		currency,
+		maxStops: options?.maxStops,
+		activeEvents,
+		arrivalBufferMinutes: options?.arrivalBufferMinutes
+	};
+
+	const recoveredItineraries: AirportFlight[] = [];
+	const succeededRoutes = new Set<string>();
+	const retriedKeys = new Set<string>();
+	const stillFailedByRoute = new Map<string, FailedAirportProbe>();
+
+	// Probe each failed route sequentially so we never burst Google Flights and re-trigger verification
+	for (const probe of probesToRetry) {
+		if (options?.signal?.aborted) return existing;
+		const routeKey = `${probe.origin}:${probe.destination}`;
+		retriedKeys.add(routeKey);
+		const days =
+			probe.daysBefore && probe.daysBefore.length > 0 ? probe.daysBefore : [MIN_DAYS_BEFORE];
+
+		for (const daysBefore of days) {
+			if (options?.signal?.aborted) return existing;
+			const res = await fetchFlightForAirport(
+				probe.origin,
+				probe.destination,
+				shiftDate(comp.start_date, -daysBefore),
+				returnDate,
+				true,
+				daysBefore,
+				undefined,
+				undefined,
+				comp,
+				options?.signal,
+				fetchOptions
+			);
+			if (options?.signal?.aborted) return existing;
+			if (res.kind === 'hit') {
+				succeededRoutes.add(routeKey);
+				recoveredItineraries.push(...(res.itineraries ?? [res.result]));
+			} else if (res.kind === 'error') {
+				const prev = stillFailedByRoute.get(routeKey);
+				if (!prev) {
+					stillFailedByRoute.set(routeKey, {
+						origin: probe.origin,
+						destination: probe.destination,
+						fallbackUrl: res.fallbackUrl ?? probe.fallbackUrl,
+						daysBefore: [daysBefore]
+					});
+				} else {
+					if (!prev.fallbackUrl && res.fallbackUrl) prev.fallbackUrl = res.fallbackUrl;
+					prev.daysBefore = Array.from(new Set([...(prev.daysBefore ?? []), daysBefore])).sort(
+						(a, b) => a - b
+					);
+				}
+			}
+		}
+	}
+
+	const deduped = new Map<string, AirportFlight>();
+	const existingItems = [
+		...(existing.itineraries ?? []),
+		existing.primary,
+		existing.cheaperAlt,
+		existing.cheaperFromAlt
+	].filter((x): x is AirportFlight => Boolean(x));
+
+	for (const item of [...existingItems, ...recoveredItineraries]) {
+		const key = itineraryKey(item);
+		if (!deduped.has(key)) deduped.set(key, item);
+	}
+	const allItems = Array.from(deduped.values());
+
+	const allNearby = findNearestAirports(
+		comp.latitude_degrees,
+		comp.longitude_degrees,
+		MAX_AIRPORT_COUNT
+	);
+	const destRank = new Map<string, number>();
+	allNearby.forEach((a, idx) => destRank.set(a.airport.iata, idx));
+
+	const primaryHome = homeAirports[0] ?? null;
+	const itemTier = (item: AirportFlight): number => {
+		const isPrimHome = !primaryHome || item.flight.origin === primaryHome;
+		const late = isFlightLate(item.flight, comp, item.daysBefore, lateOptions);
+		if (isPrimHome && !late) return 0;
+		if (isPrimHome && late) return 1;
+		if (!isPrimHome && !late) return 2;
+		return 3;
+	};
+
+	const bestTier = allItems.reduce((min, item) => Math.min(min, itemTier(item)), Infinity);
+	const bestPool = allItems.filter((item) => itemTier(item) === bestTier);
+	bestPool.sort((a, b) => {
+		const rankA = destRank.get(a.flight.destination) ?? Infinity;
+		const rankB = destRank.get(b.flight.destination) ?? Infinity;
+		if (rankA !== rankB) return rankA - rankB;
+		return a.flight.price - b.flight.price;
+	});
+	const nextPrimary = bestPool[0] ?? null;
+
+	let cheaperAlt: AirportFlight | null = null;
+	let cheaperFromAlt: AirportFlight | null = null;
+	let nearestAirportIata: string | undefined;
+
+	if (nextPrimary) {
+		const primDest = nextPrimary.flight.destination;
+		const primOrig = nextPrimary.flight.origin;
+		const primPrice = nextPrimary.flight.price;
+
+		cheaperAlt =
+			allItems
+				.filter(
+					(f) =>
+						f !== nextPrimary && f.flight.destination !== primDest && f.flight.price < primPrice
+				)
+				.sort((a, b) => a.flight.price - b.flight.price)[0] ?? null;
+
+		cheaperFromAlt =
+			allItems
+				.filter(
+					(f) =>
+						f !== nextPrimary &&
+						f.flight.destination === primDest &&
+						f.flight.origin !== primOrig &&
+						f.flight.price < primPrice
+				)
+				.sort((a, b) => a.flight.price - b.flight.price)[0] ?? null;
+
+		const nearestEligible = allNearby.find((a) => a.airport.iata !== primOrig)?.airport.iata;
+		if (nearestEligible && nearestEligible !== primDest) {
+			nearestAirportIata = nearestEligible;
+		}
+	}
+
+	const sortedItineraries = [...allItems].sort((a, b) => a.flight.price - b.flight.price);
+	let itineraries = sortedItineraries.slice(0, MAX_RETAINED_ITINERARIES);
+	if (nextPrimary) {
+		const nextPrimKey = itineraryKey(nextPrimary);
+		if (!itineraries.some((item) => itineraryKey(item) === nextPrimKey)) {
+			itineraries = [...sortedItineraries.slice(0, MAX_RETAINED_ITINERARIES - 1), nextPrimary].sort(
+				(a, b) => a.flight.price - b.flight.price
+			);
+		}
+	}
+
+	const untouchedFailed = (existing.failedAirports ?? []).filter(
+		(p) => !retriedKeys.has(`${p.origin}:${p.destination}`)
+	);
+	const remainingFailed = [
+		...untouchedFailed,
+		...Array.from(stillFailedByRoute.entries())
+			.filter(([routeKey]) => !succeededRoutes.has(routeKey))
+			.map(([, probe]) => probe)
+	];
+
+	return {
+		...existing,
+		primary: nextPrimary,
+		cheaperAlt,
+		cheaperFromAlt,
+		fallbackUrl: nextPrimary?.fallbackUrl ?? existing.fallbackUrl,
+		nearestAirportIata,
+		failedAirports: remainingFailed.length > 0 ? remainingFailed : undefined,
 		itineraries,
 		returnDateUsed: returnDate,
 		currency
@@ -911,8 +1201,73 @@ export function selectFilteredFlight(
 	};
 }
 
+function findMatchingSegments(
+	candidates: FlightResult[],
+	target: FlightResult
+): FlightSegmentRef[] | null {
+	const exact = candidates.find(
+		(f) =>
+			f.segments &&
+			f.segments.length > 0 &&
+			f.origin === target.origin &&
+			f.destination === target.destination &&
+			f.departureTime === target.departureTime &&
+			f.arrivalTime === target.arrivalTime &&
+			f.airline === target.airline &&
+			f.stops === target.stops
+	);
+	if (exact?.segments) return exact.segments;
+
+	const relaxed = candidates.find(
+		(f) =>
+			f.segments &&
+			f.segments.length > 0 &&
+			f.origin === target.origin &&
+			f.destination === target.destination &&
+			f.departureTime === target.departureTime &&
+			f.airline === target.airline
+	);
+	return relaxed?.segments ?? null;
+}
+
 /**
- * Fetch one-way return flight itineraries from a competition airport back to a home airport.
+ * Re-fetch a round-trip outbound search to hydrate missing segment flight numbers on legacy cached flights.
+ */
+export async function resolveOutboundSegments(
+	targetFlight: FlightResult,
+	outboundDepartDate: string,
+	roundTripReturnDate: string,
+	currency = 'USD',
+	maxStops?: number | null,
+	signal?: AbortSignal
+): Promise<{ segments: FlightSegmentRef[] | null; refreshedFlights: FlightResult[] }> {
+	if (targetFlight.segments && targetFlight.segments.length > 0) {
+		return { segments: targetFlight.segments, refreshedFlights: [] };
+	}
+	const url = buildFlightsApiUrl({
+		origin: targetFlight.origin,
+		destination: targetFlight.destination,
+		departDate: outboundDepartDate,
+		returnDate: roundTripReturnDate,
+		skipCache: true,
+		currency,
+		maxStops
+	});
+	const outcome = await fetchFlightsApi(url, signal);
+	if (!outcome.ok) {
+		return { segments: null, refreshedFlights: [] };
+	}
+	const refreshedFlights = outcome.data.flights ?? [];
+	return {
+		segments: findMatchingSegments(refreshedFlights, targetFlight),
+		refreshedFlights
+	};
+}
+
+/**
+ * Fetch return flight itineraries from a competition airport back to a home airport.
+ * When `outboundDepartDate` and `outboundSegments` are supplied, queries Google Flights
+ * as a paired round-trip so returned itineraries carry exact round-trip total prices.
  */
 export async function fetchReturnFlights(
 	destIata: string,
@@ -920,22 +1275,46 @@ export async function fetchReturnFlights(
 	returnDate: string,
 	currency = 'USD',
 	maxStops?: number | null,
-	signal?: AbortSignal
-): Promise<{ flights: FlightResult[]; fallbackUrl: string | null }> {
+	signal?: AbortSignal,
+	outboundDepartDate?: string,
+	skipCache = false,
+	outboundSegments?: FlightSegmentRef[]
+): Promise<{
+	flights: FlightResult[];
+	fallbackUrl: string | null;
+	roundTripFallbackUrl: string | null;
+	pricingMode: 'round-trip-total' | 'one-way';
+	error: string | null;
+}> {
+	const hasPairedOutbound = Boolean(
+		outboundDepartDate && outboundSegments && outboundSegments.length > 0
+	);
 	const url = buildFlightsApiUrl({
 		origin: destIata,
 		destination: homeIata,
 		departDate: returnDate,
+		outboundDepartDate,
+		outboundSegments: hasPairedOutbound ? outboundSegments : undefined,
+		skipCache,
 		currency,
 		maxStops
 	});
 	const outcome = await fetchFlightsApi(url, signal);
 	if (!outcome.ok) {
-		return { flights: [], fallbackUrl: outcome.fallbackUrl };
+		return {
+			flights: [],
+			fallbackUrl: outcome.fallbackUrl,
+			roundTripFallbackUrl: outcome.roundTripFallbackUrl ?? null,
+			pricingMode: hasPairedOutbound ? 'round-trip-total' : 'one-way',
+			error: outcome.aborted ? null : 'Return flight times are temporarily unavailable.'
+		};
 	}
 	return {
 		flights: outcome.data.flights ?? [],
-		fallbackUrl: outcome.data.fallbackUrl ?? null
+		fallbackUrl: outcome.data.fallbackUrl ?? null,
+		roundTripFallbackUrl: outcome.data.roundTripFallbackUrl ?? null,
+		pricingMode: outcome.data.pricingMode ?? (hasPairedOutbound ? 'round-trip-total' : 'one-way'),
+		error: null
 	};
 }
 
@@ -975,33 +1354,54 @@ export async function fetchFlightsForCompetitions(
 	//   - deferred: closed. Prices are decorative; fetch them only after priority
 	//     finishes so the queue isn't split between relevant and irrelevant work.
 	// When skipClosed is on, deferred is dropped entirely.
+	// Details can still be arriving while this runs, so status is checked when a
+	// comp is picked, not up front.
 	const isClosed = (c: EnrichedCompetition) => c.wcif?.registrationStatus === 'closed';
-	const priority = nonDriveable.filter((c) => !isClosed(c));
-	const deferred = skipClosed ? [] : nonDriveable.filter(isClosed);
+	const priority = [...nonDriveable];
+	const deferred: EnrichedCompetition[] = [];
 
 	const newFlights = new Map<string, CompFlightData>();
 
+	const takeNext = async (bucket: EnrichedCompetition[]): Promise<EnrichedCompetition | null> => {
+		while (bucket.length > 0 && !signal?.aborted) {
+			let idx = bucket.findIndex((c) => c.wcif !== null);
+			if (idx === -1) {
+				if (options?.detailsPending?.()) {
+					await abortableSleep(DETAILS_POLL_MS, signal);
+					continue;
+				}
+				idx = 0;
+			}
+			const [comp] = bucket.splice(idx, 1);
+			if (bucket === priority && isClosed(comp)) {
+				if (!skipClosed) deferred.push(comp);
+				continue;
+			}
+			return comp;
+		}
+		return null;
+	};
+
 	const runPhase = async (bucket: EnrichedCompetition[]) => {
 		if (bucket.length === 0 || signal?.aborted) return;
-		let nextIdx = 0;
 		const workerCount = Math.min(MAX_CONCURRENT_COMPS, bucket.length);
 		const workers = Array.from({ length: workerCount }, async () => {
-			while (nextIdx < bucket.length) {
-				if (signal?.aborted) return;
-				const comp = bucket[nextIdx++];
+			let comp: EnrichedCompetition | null;
+			while ((comp = await takeNext(bucket)) !== null) {
+				const { id } = comp;
 				try {
 					const result = await searchFlightsForComp(
 						comp,
 						homeAirports,
 						maxDaysBeforeComp,
 						false,
-						onDayProgress ? (done, total) => onDayProgress(comp.id, done, total) : undefined,
+						onDayProgress ? (done, total) => onDayProgress(id, done, total) : undefined,
 						onRouteEvent,
 						signal,
 						options
 					);
 					if (signal?.aborted) return;
-					newFlights.set(comp.id, result);
+					newFlights.set(id, result);
 					onUpdate(new Map(newFlights));
 				} catch {
 					if (signal?.aborted) return;

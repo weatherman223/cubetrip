@@ -1,15 +1,12 @@
 import { delay } from '$lib/utils/delay';
 
-// Queue tuning. Conservative defaults used to be 6 concurrent @ 250ms spacing
-// (~24 req/s). After the per-route no-inventory cache absorbed most of the
-// wasted requests and we added a 5-min server-side failure cache, there's
-// enough headroom to push harder: 10 concurrent @ 150ms ≈ 67 req/s. Queue
-// depth raised to 100 so a weekend-scale fan-out (15 comps × 3 origins × 5
-// airports = 225 concurrent requests peaking on day 1) absorbs into the queue
-// instead of cascading 429s at the client.
+// Queue tuning. Keep concurrency and spacing conservative enough (4 concurrent @
+// 350ms spacing) to avoid triggering Google Flights "Verifying..." bot checks
+// during weekend-scale searches and return-flight lookups, while queue depth
+// (100) absorbs burst fan-outs without immediately throwing 429s.
 const MAX_QUEUE_DEPTH = 100;
-const MAX_CONCURRENT = 10;
-const MIN_SPACING_MS = 150;
+const MAX_CONCURRENT = 4;
+const MIN_SPACING_MS = 350;
 const BACKOFF_CAP_MS = 30000;
 const ERROR_DECAY_MS = 60000;
 

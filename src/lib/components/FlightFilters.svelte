@@ -5,17 +5,20 @@
 	let {
 		maxPrice = null,
 		maxStops = null,
+		allowSameDayArrival = false,
 		allowSameDayReturn = false,
 		currency = 'USD',
 		onChange
 	}: {
 		maxPrice?: number | null;
 		maxStops?: 0 | 1 | null;
+		allowSameDayArrival?: boolean;
 		allowSameDayReturn?: boolean;
 		currency?: SupportedCurrency;
 		onChange: (partial: {
 			maxPrice?: number | null;
 			maxStops?: 0 | 1 | null;
+			allowSameDayArrival?: boolean;
 			allowSameDayReturn?: boolean;
 			currency?: SupportedCurrency;
 		}) => void;
@@ -128,6 +131,34 @@
 				</button>
 			{/each}
 		</div>
+	</div>
+
+	<!-- Allow Same-Day Arrival -->
+	<div>
+		<label class="group flex cursor-pointer items-center gap-2.5">
+			<div class="relative flex items-center">
+				<input
+					type="checkbox"
+					checked={allowSameDayArrival}
+					onchange={(e) => onChange({ allowSameDayArrival: e.currentTarget.checked })}
+					class="peer sr-only"
+				/>
+				<div
+					class="h-5 w-9 rounded-full bg-airline-slate transition-colors peer-checked:bg-airline-amber"
+				></div>
+				<div
+					class="absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-transform peer-checked:translate-x-4"
+				></div>
+			</div>
+			<div>
+				<span class="font-mono text-[10px] tracking-widest text-airline-amber uppercase">
+					ALLOW SAME-DAY ARRIVAL
+				</span>
+				<p class="text-[10px] text-slate-500">
+					Check morning flights landing on day 1 before your first event
+				</p>
+			</div>
+		</label>
 	</div>
 
 	<!-- Allow Same-Day Return -->

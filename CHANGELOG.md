@@ -2,6 +2,27 @@
 
 All notable changes to CubeTrip are recorded here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [SemVer](https://semver.org/).
 
+## [0.3.3] — 2026-12-22
+
+### Added
+
+- Competition detail drawer with event schedules, selectable outbound flights, and return flights priced as a round trip with booking links.
+- Per-competition event picks and leave-early times, plus arrival and departure buffers, for judging whether a flight arrives in time.
+- Same-day arrival and return, max price, stops, currency, and hide-waitlist options.
+- Saved trips, map clustering, FTO support, and a "How it works" guide.
+- Warnings for routes that failed to load, with a retry for just those routes.
+
+### Changed
+
+- Flights on large searches start at the first WCA rate-limit pause instead of after all competition details load.
+- Slowed Google Flights requests to 4 at a time, 350ms apart, and shortened the empty-route cache to 2 hours.
+
+### Fixed
+
+- Flight searches failing at random: Google's intermittent "Verifying..." page is now retried after a short wait instead of counting as an error.
+- "WCA API temporarily unavailable" errors caused by exceeding WCA's 60 requests per minute: all WCA requests now share one budget, and hitting the limit shows how long to wait.
+- Large searches leaving some competitions on unknown status after repeated rate-limit pauses.
+
 ## [0.3.2] — 2026-12-11
 
 ### Changed

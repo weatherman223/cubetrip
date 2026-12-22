@@ -257,7 +257,7 @@
 
 		if (onInspect) {
 			parts.push(
-				`<button type="button" data-action="inspect" data-comp-id="${esc(comp.id)}" style="background:#0f172a;color:#f8fafc;border:1px solid #334155;border-radius:6px;padding:${pad};font-family:'JetBrains Mono',ui-monospace,monospace;font-size:${size};font-weight:700;letter-spacing:0.04em;cursor:pointer">INSPECT →</button>`
+				`<button type="button" data-action="inspect" data-comp-id="${esc(comp.id)}" style="background:#0f172a;color:#f8fafc;border:1px solid #334155;border-radius:6px;padding:${pad};font-family:'JetBrains Mono',ui-monospace,monospace;font-size:${size};font-weight:700;letter-spacing:0.04em;cursor:pointer">FLIGHTS &amp; SCHEDULE</button>`
 			);
 		}
 
@@ -301,7 +301,7 @@
 				${travelInfo ? `<div style="font-size:12px;font-weight:bold;color:#d97706;margin-top:2px">${esc(travelInfo)}</div>` : ''}
 				${actionButtons ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">${actionButtons}</div>` : ''}
 				<div style="margin-top:7px">
-					<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="font-size:10px;color:#0284c7;text-decoration:none;font-weight:600">VIEW ON WCA →</a>
+					<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="font-size:10px;color:#0284c7;text-decoration:none;font-weight:600">WCA PAGE ↗</a>
 				</div>
 			</div>
 		`;
@@ -333,7 +333,7 @@
 						</div>
 						<div style="display:flex;align-items:center;flex-wrap:wrap;gap:5px">
 							${actionButtons}
-							<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="font-size:9px;color:#0284c7;text-decoration:none;font-weight:600;margin-left:auto">WCA →</a>
+							<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="font-size:9px;color:#0284c7;text-decoration:none;font-weight:600;margin-left:auto">WCA ↗</a>
 						</div>
 					</div>
 				`;

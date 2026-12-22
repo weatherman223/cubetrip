@@ -1,4 +1,5 @@
 import protobuf from 'protobufjs/light';
+import type { FlightSegmentRef } from './types';
 
 const { Type, Field, Enum, Root } = protobuf;
 
@@ -38,9 +39,19 @@ Passenger.add('INFANT_IN_SEAT', 3);
 Passenger.add('INFANT_ON_LAP', 4);
 root.add(Passenger);
 
+// SelectedFlight message (outbound/return leg selection inside FlightData field 4)
+const SelectedFlight = new Type('SelectedFlight');
+SelectedFlight.add(new Field('from', 1, 'string'));
+SelectedFlight.add(new Field('date', 2, 'string'));
+SelectedFlight.add(new Field('to', 3, 'string'));
+SelectedFlight.add(new Field('airline', 5, 'string'));
+SelectedFlight.add(new Field('flightNumber', 6, 'string'));
+root.add(SelectedFlight);
+
 // FlightData message
 const FlightData = new Type('FlightData');
 FlightData.add(new Field('date', 2, 'string'));
+FlightData.add(new Field('selected', 4, 'SelectedFlight', 'repeated'));
 FlightData.add(new Field('maxStops', 5, 'int32', 'optional'));
 FlightData.add(new Field('airlines', 6, 'string', 'repeated'));
 FlightData.add(new Field('fromAirport', 13, 'Airport'));
@@ -68,20 +79,24 @@ export function encodeFlightSearch(
 	destination: string,
 	departDate: string,
 	returnDate?: string,
-	options?: { maxStops?: number }
+	options?: {
+		maxStops?: number;
+		selectedOutboundSegments?: FlightSegmentRef[];
+		selectedReturnSegments?: FlightSegmentRef[];
+	}
 ): string {
 	const maxStops = options?.maxStops;
-	const buildLeg = (from: string, to: string, date: string) => ({
+	const buildLeg = (from: string, to: string, date: string, selected?: FlightSegmentRef[]) => ({
 		date,
 		fromAirport: { airport: from },
 		toAirport: { airport: to },
-		...(maxStops !== undefined ? { maxStops } : {})
+		...(selected && selected.length > 0 ? { selected } : maxStops !== undefined ? { maxStops } : {})
 	});
 
-	const flightLegs = [buildLeg(origin, destination, departDate)];
+	const flightLegs = [buildLeg(origin, destination, departDate, options?.selectedOutboundSegments)];
 
 	if (returnDate) {
-		flightLegs.push(buildLeg(destination, origin, returnDate));
+		flightLegs.push(buildLeg(destination, origin, returnDate, options?.selectedReturnSegments));
 	}
 
 	const message = Info.create({

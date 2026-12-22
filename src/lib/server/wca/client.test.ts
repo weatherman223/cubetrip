@@ -9,6 +9,7 @@ vi.mock('$lib/server/cache/coalesce', () => ({
 	withCoalesce: vi.fn((_key: string, fn: () => Promise<unknown>) => fn())
 }));
 import { parseLinkHeader, WCAApiError, fetchCompetitions, fetchWCIF } from './client';
+import { wcaBudget } from './request-budget';
 import { getCache } from '$lib/server/cache';
 import { makeCompetition, makeWCIF } from '$lib/test-utils/fixtures';
 
@@ -29,6 +30,9 @@ function mockFetchResponse(body: unknown, status = 200, headers: Record<string, 
 beforeEach(() => {
 	vi.clearAllMocks();
 	vi.stubGlobal('fetch', vi.fn());
+	// The budget is a singleton; without this, requests would add up across tests.
+	vi.spyOn(wcaBudget, 'tryClaim').mockReturnValue(0);
+	vi.spyOn(wcaBudget, 'block').mockReturnValue(undefined);
 });
 
 afterEach(() => {
@@ -118,8 +122,59 @@ describe('wcaFetch via fetchCompetitions', () => {
 		expect(fetch).toHaveBeenCalledTimes(1);
 	});
 
-	it('throws WCAApiError with correct status', async () => {
+	it('429: retries with backoff and throws WCAApiError(429) if exhausted', async () => {
+		vi.useFakeTimers();
+		vi.mocked(fetch).mockImplementation(() => mockFetchResponse(null, 429, { 'Retry-After': '1' }));
+
+		const promise = fetchCompetitions({ start: '2025-08-01', end: '2025-08-31' });
+		const caught = promise.catch((e) => e);
+		await vi.runAllTimersAsync();
+		const err = await caught;
+
+		expect(err).toBeInstanceOf(WCAApiError);
+		expect((err as WCAApiError).status).toBe(429);
+		expect(fetch).toHaveBeenCalledTimes(3);
+	});
+
+	it('429 then 200: retries and succeeds using Retry-After', async () => {
+		vi.useFakeTimers();
+		const comps = [makeCompetition()];
+
+		vi.mocked(fetch)
+			.mockReturnValueOnce(mockFetchResponse(null, 429, { 'Retry-After': '1' }))
+			.mockReturnValueOnce(mockFetchResponse(comps));
+
+		const promise = fetchCompetitions({ start: '2025-08-01', end: '2025-08-31' });
+		await vi.runAllTimersAsync();
+		const result = await promise;
+
+		expect(result).toEqual(comps);
+		expect(fetch).toHaveBeenCalledTimes(2);
+	});
+
+	it('429 without Retry-After (what WCA sends) throws immediately and pauses all requests', async () => {
 		vi.mocked(fetch).mockReturnValue(mockFetchResponse(null, 429));
+
+		const err = await fetchCompetitions({ start: '2025-08-01', end: '2025-08-31' }).catch((e) => e);
+		expect(err).toBeInstanceOf(WCAApiError);
+		expect(err.status).toBe(429);
+		expect(err.retryAfterSeconds).toBe(60);
+		expect(fetch).toHaveBeenCalledTimes(1);
+		expect(wcaBudget.block).toHaveBeenCalledWith(60_000);
+	});
+
+	it('used-up budget throws 429 without contacting WCA', async () => {
+		vi.mocked(wcaBudget.tryClaim).mockReturnValue(41_200);
+
+		const err = await fetchCompetitions({ start: '2025-08-01', end: '2025-08-31' }).catch((e) => e);
+		expect(err).toBeInstanceOf(WCAApiError);
+		expect(err.status).toBe(429);
+		expect(err.retryAfterSeconds).toBe(42);
+		expect(fetch).not.toHaveBeenCalled();
+	});
+
+	it('429 with long Retry-After > 5s throws immediately with retryAfterSeconds', async () => {
+		vi.mocked(fetch).mockReturnValueOnce(mockFetchResponse(null, 429, { 'Retry-After': '45' }));
 
 		try {
 			await fetchCompetitions({ start: '2025-08-01', end: '2025-08-31' });
@@ -127,6 +182,8 @@ describe('wcaFetch via fetchCompetitions', () => {
 		} catch (err) {
 			expect(err).toBeInstanceOf(WCAApiError);
 			expect((err as WCAApiError).status).toBe(429);
+			expect((err as WCAApiError).retryAfterSeconds).toBe(45);
+			expect(fetch).toHaveBeenCalledTimes(1);
 		}
 	});
 });

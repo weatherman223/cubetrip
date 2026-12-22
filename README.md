@@ -2,7 +2,7 @@
 
 A web app for speedcubers to find WCA competitions they can spontaneously travel to. Pick a date range, see open competitions worldwide, and compare flight costs or driving distances.
 
-> **Beta 0.3.2** — no hosted instance yet; clone and run locally below. See [CHANGELOG.md](CHANGELOG.md) for release notes.
+> **Beta 0.3.3** — no hosted instance yet; clone and run locally below. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ## Quick Start
 

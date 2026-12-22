@@ -37,7 +37,9 @@
 	let maxPrice = $state<number | null>(null);
 	let maxStops = $state<0 | 1 | null>(null);
 	let eventMatchMode = $state<EventMatchMode>('any');
+	let allowSameDayArrival = $state(false);
 	let allowSameDayReturn = $state(false);
+	let hideWaitlist = $state(false);
 	let arrivalBufferMinutes = $state(90);
 	let departureBufferMinutes = $state(120);
 
@@ -63,7 +65,9 @@
 			maxPrice = p.maxPrice;
 			maxStops = p.maxStops;
 			eventMatchMode = p.eventMatchMode;
+			allowSameDayArrival = p.allowSameDayArrival;
 			allowSameDayReturn = p.allowSameDayReturn;
+			hideWaitlist = p.hideWaitlist;
 			arrivalBufferMinutes = p.arrivalBufferMinutes;
 			departureBufferMinutes = p.departureBufferMinutes;
 		}
@@ -132,7 +136,9 @@
 			maxPrice: normalizedMaxPrice,
 			maxStops,
 			eventMatchMode,
+			allowSameDayArrival,
 			allowSameDayReturn,
+			hideWaitlist,
 			arrivalBufferMinutes: clampBuffer(arrivalBufferMinutes, 90),
 			departureBufferMinutes: clampBuffer(departureBufferMinutes, 120)
 		});
@@ -426,6 +432,7 @@
 					<FlightFilters
 						{maxPrice}
 						{maxStops}
+						{allowSameDayArrival}
 						{allowSameDayReturn}
 						{currency}
 						onChange={(partial) => {
@@ -433,6 +440,8 @@
 								maxPrice = partial.maxPrice;
 							if ('maxStops' in partial && partial.maxStops !== undefined)
 								maxStops = partial.maxStops;
+							if ('allowSameDayArrival' in partial && partial.allowSameDayArrival !== undefined)
+								allowSameDayArrival = partial.allowSameDayArrival;
 							if ('allowSameDayReturn' in partial && partial.allowSameDayReturn !== undefined)
 								allowSameDayReturn = partial.allowSameDayReturn;
 							if ('currency' in partial && partial.currency !== undefined)
@@ -646,6 +655,29 @@
 							</span>
 							<p class="text-[10px] text-slate-500">
 								Don't search flights for competitions you can't register for. Faster results.
+							</p>
+						</div>
+					</label>
+				</div>
+
+				<!-- Hide Waitlisted Comps -->
+				<div>
+					<label class="group flex cursor-pointer items-center gap-2.5">
+						<div class="toggle-track relative">
+							<input type="checkbox" bind:checked={hideWaitlist} class="peer sr-only" />
+							<div
+								class="h-5 w-9 rounded-full bg-airline-slate transition-colors peer-checked:bg-airline-amber"
+							></div>
+							<div
+								class="absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-transform peer-checked:translate-x-4"
+							></div>
+						</div>
+						<div>
+							<span class="font-mono text-[10px] tracking-widest text-airline-amber uppercase">
+								HIDE WAITLISTED COMPS
+							</span>
+							<p class="text-[10px] text-slate-500">
+								Hide competitions that are at capacity with a waitlist
 							</p>
 						</div>
 					</label>

@@ -95,6 +95,10 @@ export function setCache<T>(key: string, value: T, ttlMs: number): void {
 	stmtSet.run(key, JSON.stringify(value), Date.now() + ttlMs, CACHE_SCHEMA_VERSION);
 }
 
+export function deleteCache(key: string): void {
+	stmtDeleteByKey.run(key);
+}
+
 export function cleanExpired(): void {
 	stmtClean.run(Date.now());
 	db.pragma('incremental_vacuum(100)');

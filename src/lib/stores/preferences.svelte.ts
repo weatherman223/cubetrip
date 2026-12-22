@@ -61,8 +61,12 @@ export interface UserPreferences {
 	maxStops: 0 | 1 | null;
 	/** Whether selected events match competitions with 'any' or 'all' of the chosen events. */
 	eventMatchMode: EventMatchMode;
+	/** Whether to allow outbound flights arriving on the morning of comp start day. */
+	allowSameDayArrival: boolean;
 	/** Whether to allow return flights departing on the same evening after a comp ends. */
 	allowSameDayReturn: boolean;
+	/** Whether to hide competitions whose registration is full with a waitlist. */
+	hideWaitlist: boolean;
 	/** Minimum minutes before first event / comp start when arriving by flight (0–360). */
 	arrivalBufferMinutes: number;
 	/** Minimum minutes after last event / comp end before return flight departure (0–360). */
@@ -89,7 +93,9 @@ const defaults: UserPreferences = {
 	maxPrice: null,
 	maxStops: null,
 	eventMatchMode: 'any',
+	allowSameDayArrival: false,
 	allowSameDayReturn: false,
+	hideWaitlist: false,
 	arrivalBufferMinutes: 90,
 	departureBufferMinutes: 120
 };

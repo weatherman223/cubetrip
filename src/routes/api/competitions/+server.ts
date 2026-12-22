@@ -39,6 +39,17 @@ export const GET: RequestHandler = async ({ url }) => {
 		return json({ competitions, total: competitions.length, fetchedAt: new Date().toISOString() });
 	} catch (err) {
 		if (err instanceof WCAApiError) {
+			if (err.status === 429) {
+				const seconds = err.retryAfterSeconds ?? 60;
+				logger.warn({ seconds }, 'WCA API rate-limited fetching competitions');
+				return apiError(
+					'RATE_LIMITED',
+					`WCA only allows 60 requests a minute and we've hit that. Try again in ${seconds} seconds.`,
+					429,
+					undefined,
+					{ 'Retry-After': String(seconds) }
+				);
+			}
 			logger.error({ err }, 'WCA API error fetching competitions');
 			return apiError('UPSTREAM_UNAVAILABLE', 'WCA API temporarily unavailable', 502);
 		}

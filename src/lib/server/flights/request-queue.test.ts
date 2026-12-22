@@ -2,10 +2,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { QueueFullError, RequestQueue } from './request-queue';
 
 // Keep in sync with the module constants in request-queue.ts.
-const MIN_SPACING_MS = 150;
+const MIN_SPACING_MS = 350;
 const BACKOFF_CAP_MS = 30000;
 const ERROR_DECAY_MS = 60000;
-const MAX_CONCURRENT = 10;
+const MAX_CONCURRENT = 4;
 const MAX_QUEUE_DEPTH = 100;
 
 describe('QueueFullError', () => {

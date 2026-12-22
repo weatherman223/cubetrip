@@ -42,6 +42,14 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
+const limited = () =>
+	({
+		ok: false,
+		status: 429,
+		headers: { get: (h: string) => (h === 'Retry-After' ? '60' : null) },
+		json: () => Promise.resolve({})
+	}) as unknown as Response;
+
 describe('retryUnknownComps', () => {
 	it('no unknown comps: returns immediately without fetching', async () => {
 		const comps = [
@@ -130,8 +138,8 @@ describe('retryUnknownComps', () => {
 		expect(comps[0].wcif).toBeNull();
 	});
 
-	it('onUpdate fires once per attempt that resolves at least one comp', async () => {
-		// All succeed on first attempt → single onUpdate.
+	it('onUpdate fires periodically as batches resolve and at end of attempt', async () => {
+		// 7 comps with MAX_CONCURRENT_WCIF=6 fires once after 6 resolve and once for the 7th.
 		const comps = Array.from({ length: 7 }, (_, i) =>
 			makeEnrichedCompetition({ id: `Comp${i}`, wcif: null })
 		);
@@ -144,20 +152,20 @@ describe('retryUnknownComps', () => {
 		await vi.runAllTimersAsync();
 		await promise;
 
-		expect(onUpdate).toHaveBeenCalledTimes(1);
-		// Each call receives an array (spread copy of competitions)
+		expect(onUpdate.mock.calls.length).toBeGreaterThanOrEqual(1);
 		expect(Array.isArray(onUpdate.mock.calls[0][0])).toBe(true);
+		for (const c of comps) expect(c.wcif).not.toBeNull();
 	});
 
-	it('fans out all unresolved comps in parallel per attempt', async () => {
-		// 20 comps; attempt 1 fails 3 of them. Attempt 2 should fire exactly those
-		// 3 in a single parallel burst, not batched.
-		const comps = Array.from({ length: 20 }, (_, i) =>
+	it('bounds concurrent WCIF fetches per attempt and retries failures', async () => {
+		// 15 comps; attempt 1 fails 3 of them. Concurrency stays <= 6 in-flight at once,
+		// and attempt 2 retries only those 3.
+		const comps = Array.from({ length: 15 }, (_, i) =>
 			makeEnrichedCompetition({ id: `ParComp${i}`, wcif: null })
 		);
 		const onUpdate = vi.fn();
 		const wcifData = makeWCIF();
-		const failIds = new Set(['ParComp3', 'ParComp11', 'ParComp17']);
+		const failIds = new Set(['ParComp3', 'ParComp11', 'ParComp14']);
 		const seen = new Map<string, number>(); // id -> times requested
 		let attempt1Calls = 0;
 		let attempt2Calls = 0;
@@ -172,7 +180,7 @@ describe('retryUnknownComps', () => {
 			peakInflight = Math.max(peakInflight, inflight);
 			if (seenCount === 1) attempt1Calls++;
 			else attempt2Calls++;
-			// Yield so concurrent callers can increment inflight too
+			// Yield so concurrent workers can increment inflight too
 			await Promise.resolve();
 			inflight--;
 			if (seenCount === 1 && failIds.has(id)) return mockFetchFail(500);
@@ -183,9 +191,10 @@ describe('retryUnknownComps', () => {
 		await vi.runAllTimersAsync();
 		await promise;
 
-		expect(attempt1Calls).toBe(20);
+		expect(attempt1Calls).toBe(15);
 		expect(attempt2Calls).toBe(3);
-		expect(peakInflight).toBeGreaterThanOrEqual(20);
+		expect(peakInflight).toBeLessThanOrEqual(6);
+		expect(peakInflight).toBeGreaterThan(1);
 		for (const c of comps) expect(c.wcif).not.toBeNull();
 	});
 
@@ -240,5 +249,122 @@ describe('retryUnknownComps', () => {
 		}
 
 		setTimeoutSpy.mockRestore();
+	});
+
+	it('scopes fetches to targetIds when provided', async () => {
+		const comps = [
+			makeEnrichedCompetition({ id: 'USComp1', wcif: null }),
+			makeEnrichedCompetition({ id: 'EUComp1', wcif: null }),
+			makeEnrichedCompetition({ id: 'USComp2', wcif: null })
+		];
+		const onUpdate = vi.fn();
+		const wcifData = makeWCIF();
+		vi.mocked(fetch).mockImplementation(() => mockFetchOk(wcifData));
+
+		const promise = retryUnknownComps(comps, onUpdate, {
+			targetIds: new Set(['USComp1', 'USComp2'])
+		});
+		await vi.runAllTimersAsync();
+		await promise;
+
+		const requestedUrls = vi.mocked(fetch).mock.calls.map((c) => String(c[0]));
+		expect(requestedUrls).toEqual(['/api/wcif/USComp1', '/api/wcif/USComp2']);
+		expect(comps[0].wcif).not.toBeNull();
+		expect(comps[1].wcif).toBeNull();
+		expect(comps[2].wcif).not.toBeNull();
+	});
+
+	it('pauses on 429 using Retry-After, toggles onRateLimitChange, and resolves remaining comps', async () => {
+		const comps = Array.from({ length: 8 }, (_, i) =>
+			makeEnrichedCompetition({ id: `RateComp${i}`, wcif: null })
+		);
+		const onUpdate = vi.fn();
+		const rateLimitEvents: boolean[] = [];
+		const wcifData = makeWCIF();
+		let rateLimitedOnce = false;
+
+		vi.mocked(fetch).mockImplementation((url) => {
+			const id = String(url).split('/').pop()!;
+			if (!rateLimitedOnce && id === 'RateComp1') {
+				rateLimitedOnce = true;
+				return Promise.resolve({
+					ok: false,
+					status: 429,
+					headers: { get: (h: string) => (h === 'Retry-After' ? '20' : null) },
+					json: () => Promise.resolve({})
+				} as unknown as Response);
+			}
+			return mockFetchOk(wcifData);
+		});
+
+		const promise = retryUnknownComps(comps, onUpdate, {
+			onRateLimitChange: (limited) => rateLimitEvents.push(limited)
+		});
+		await vi.runAllTimersAsync();
+		await promise;
+
+		expect(rateLimitEvents).toContain(true);
+		expect(rateLimitEvents[rateLimitEvents.length - 1]).toBe(false);
+		for (const c of comps) expect(c.wcif).not.toBeNull();
+	});
+
+	it('keeps going through many 429 pauses as long as each round loads something', async () => {
+		const comps = Array.from({ length: 80 }, (_, i) =>
+			makeEnrichedCompetition({ id: `BigComp${i}`, wcif: null })
+		);
+		const wcifData = makeWCIF();
+		let servedThisWindow = 0;
+		let pauses = 0;
+
+		vi.mocked(fetch).mockImplementation(() => {
+			if (servedThisWindow >= 10) return Promise.resolve(limited());
+			servedThisWindow++;
+			return mockFetchOk(wcifData);
+		});
+
+		const promise = retryUnknownComps(comps, vi.fn(), {
+			onRateLimitChange: (paused) => {
+				if (paused) pauses++;
+				else servedThisWindow = 0;
+			}
+		});
+		await vi.runAllTimersAsync();
+		await promise;
+
+		expect(pauses).toBeGreaterThan(4);
+		expect(comps.filter((c) => c.wcif === null)).toHaveLength(0);
+	});
+
+	it('gives up when repeated 429 pauses load nothing', async () => {
+		const comps = [makeEnrichedCompetition({ id: 'StuckComp', wcif: null })];
+		vi.mocked(fetch).mockImplementation(() => Promise.resolve(limited()));
+
+		const promise = retryUnknownComps(comps, vi.fn());
+		await vi.runAllTimersAsync();
+		await promise;
+
+		expect(comps[0].wcif).toBeNull();
+		expect(fetch).toHaveBeenCalledTimes(5);
+	});
+
+	it('halts cleanly when AbortSignal is aborted', async () => {
+		const comps = [
+			makeEnrichedCompetition({ id: 'AbortComp1', wcif: null }),
+			makeEnrichedCompetition({ id: 'AbortComp2', wcif: null })
+		];
+		const onUpdate = vi.fn();
+		const controller = new AbortController();
+
+		vi.mocked(fetch).mockImplementation(() => {
+			controller.abort();
+			return mockFetchFail(500);
+		});
+
+		const promise = retryUnknownComps(comps, onUpdate, { signal: controller.signal });
+		await vi.runAllTimersAsync();
+		await promise;
+
+		expect(vi.mocked(fetch).mock.calls.length).toBeLessThanOrEqual(2);
+		expect(comps[0].wcif).toBeNull();
 	});
 });

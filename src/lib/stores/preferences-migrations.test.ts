@@ -131,12 +131,13 @@ describe('preferences migrations', () => {
 	describe('v3 -> v4: currency, flight filters, eventMatchMode, and travel buffers', () => {
 		it('sets all v4 defaults when migrating from v3 with none of the new fields', () => {
 			const result = migratePrefs({ schemaVersion: 3 });
-			expect(result.schemaVersion).toBe(4);
+			expect(result.schemaVersion).toBe(PREFS_SCHEMA_VERSION);
 			expect(result.currency).toBe('USD');
 			expect(result.maxPrice).toBeNull();
 			expect(result.maxStops).toBeNull();
 			expect(result.eventMatchMode).toBe('any');
 			expect(result.allowSameDayReturn).toBe(false);
+			expect(result.allowSameDayArrival).toBe(false);
 			expect(result.arrivalBufferMinutes).toBe(90);
 			expect(result.departureBufferMinutes).toBe(120);
 		});
@@ -223,14 +224,14 @@ describe('preferences migrations', () => {
 			expect(nonFinite.departureBufferMinutes).toBe(120);
 		});
 
-		it('migrates a v0 blob all the way to v4 with all defaults applied', () => {
+		it('migrates a v0 blob all the way to v6 with all defaults applied', () => {
 			const result = migratePrefs({
 				unit: 'km',
 				homeAirport: 'DEN',
 				homeLatitude: 39.8,
 				homeLongitude: -104.6
 			});
-			expect(result.schemaVersion).toBe(4);
+			expect(result.schemaVersion).toBe(PREFS_SCHEMA_VERSION);
 			expect(result.unit).toBe('km');
 			expect(result.homeAirport).toBe('DEN');
 			expect(result.maxDaysBeforeComp).toBe(3);
@@ -240,9 +241,50 @@ describe('preferences migrations', () => {
 			expect(result.maxPrice).toBeNull();
 			expect(result.maxStops).toBeNull();
 			expect(result.eventMatchMode).toBe('any');
+			expect(result.allowSameDayArrival).toBe(false);
 			expect(result.allowSameDayReturn).toBe(false);
+			expect(result.hideWaitlist).toBe(false);
 			expect(result.arrivalBufferMinutes).toBe(90);
 			expect(result.departureBufferMinutes).toBe(120);
+		});
+	});
+
+	describe('v4 -> v5: allowSameDayArrival', () => {
+		it('defaults allowSameDayArrival to false when migrating from v4', () => {
+			const result = migratePrefs({ schemaVersion: 4 });
+			expect(result.schemaVersion).toBe(PREFS_SCHEMA_VERSION);
+			expect(result.allowSameDayArrival).toBe(false);
+			expect(result.hideWaitlist).toBe(false);
+		});
+
+		it('preserves valid boolean allowSameDayArrival and replaces non-boolean with false', () => {
+			expect(
+				migratePrefs({ schemaVersion: 4, allowSameDayArrival: true }).allowSameDayArrival
+			).toBe(true);
+			expect(
+				migratePrefs({ schemaVersion: 4, allowSameDayArrival: false }).allowSameDayArrival
+			).toBe(false);
+			for (const bad of ['true', 1, null, undefined]) {
+				expect(
+					migratePrefs({ schemaVersion: 4, allowSameDayArrival: bad }).allowSameDayArrival
+				).toBe(false);
+			}
+		});
+	});
+
+	describe('v5 -> v6: hideWaitlist', () => {
+		it('defaults hideWaitlist to false when migrating from v5', () => {
+			const result = migratePrefs({ schemaVersion: 5 });
+			expect(result.schemaVersion).toBe(PREFS_SCHEMA_VERSION);
+			expect(result.hideWaitlist).toBe(false);
+		});
+
+		it('preserves valid boolean hideWaitlist and replaces non-boolean with false', () => {
+			expect(migratePrefs({ schemaVersion: 5, hideWaitlist: true }).hideWaitlist).toBe(true);
+			expect(migratePrefs({ schemaVersion: 5, hideWaitlist: false }).hideWaitlist).toBe(false);
+			for (const bad of ['true', 1, null, undefined]) {
+				expect(migratePrefs({ schemaVersion: 5, hideWaitlist: bad }).hideWaitlist).toBe(false);
+			}
 		});
 	});
 });

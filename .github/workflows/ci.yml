@@ -3,8 +3,15 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: ['**/*.md']
   pull_request:
     branches: [main]
+    paths-ignore: ['**/*.md']
+
+# A newer push to the same PR replaces its running build. Pushes to main always finish.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -14,8 +21,23 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
-          cache: npm
+      # Cache the installed packages rather than npm's downloads: most of `npm ci`
+      # is install work, which a download cache doesn't skip.
+      - uses: actions/cache/restore@v6
+        id: deps
+        with:
+          path: node_modules
+          key: node_modules-${{ runner.os }}-${{ runner.arch }}-node22-${{ hashFiles('package-lock.json') }}
       - run: npm ci
+        if: steps.deps.outputs.cache-hit != 'true'
+      # Saved before the checks run, so their own caches never end up in it.
+      - uses: actions/cache/save@v6
+        if: steps.deps.outputs.cache-hit != 'true'
+        with:
+          path: node_modules
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+      # `npm ci` does this through the `prepare` script; a cache hit skips that.
+      - run: npx svelte-kit sync
       - run: npm run lint
       - run: npm test
       - run: npm run check

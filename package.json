@@ -46,6 +46,7 @@
 		"vitest": "^4.1.1"
 	},
 	"simple-git-hooks": {
+		"post-checkout": "[ -e node_modules ] || ! grep -qs copy-only scripts/setup-worktree.sh || bash scripts/setup-worktree.sh --copy-only || true",
 		"pre-commit": "[ -x node_modules/.bin/lint-staged ] || { echo 'Dependencies are missing. Run: bash scripts/setup-worktree.sh' >&2; exit 1; }; node_modules/.bin/lint-staged"
 	},
 	"lint-staged": {

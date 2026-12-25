@@ -37,7 +37,7 @@ Pick a date → see open competitions → see flight costs or driving distance.
 
 Checks are cheap once and expensive when several agents repeat them. Keep the total down:
 
-- In a new git worktree, run `bash scripts/setup-worktree.sh` first. Checks fail without `node_modules`, and this copies it from the main checkout in seconds.
+- `git worktree add` copies `node_modules` from the main checkout for you. If it's missing, run `bash scripts/setup-worktree.sh`; checks and commits fail without it.
 - While editing, run only the affected tests: `npx vitest run src/lib/utils/dates.test.ts`.
 - Before committing, run one full pass: `npm run lint && npm run check && npm test`. Don't repeat a step that passed unless the code has changed since.
 - Run `npm run build` only after changing routes, config or dependencies. CI always builds.

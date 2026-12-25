@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Give a git worktree its own node_modules without a full install.
-# Run it from inside the worktree: bash scripts/setup-worktree.sh
+# `git worktree add` runs this through the post-checkout hook in package.json.
+# To run it by hand, from inside the worktree: bash scripts/setup-worktree.sh
+#
+# --copy-only: never fall back to a full install, which is slow and can hang offline.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
@@ -18,8 +21,11 @@ elif [ -d "$main/node_modules" ] && cmp -s package-lock.json "$main/package-lock
 		cp -R --reflink=auto "$main/node_modules" node_modules
 	fi
 	echo "Copied node_modules from $main"
+elif [ "${1:-}" = --copy-only ]; then
+	echo "No matching node_modules to copy. Run: bash scripts/setup-worktree.sh"
+	exit 0
 else
 	npm ci --prefer-offline
 fi
 
-npx svelte-kit sync
+node_modules/.bin/svelte-kit sync

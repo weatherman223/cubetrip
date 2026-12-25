@@ -3,17 +3,7 @@
  * Source: https://www.worldcubeassociation.org/api/v0
  */
 
-/** Delegate or organizer attached to a competition. */
-export interface WCAPerson {
-	id: number;
-	name: string;
-	wca_id: string | null;
-	country_iso2: string;
-	delegate_status: string | null;
-	url: string;
-}
-
-/** Competition object returned by /api/v0/competitions. */
+/** Competition from /api/v0/competitions, without the delegate and organizer profiles. */
 export interface WCACompetition {
 	id: string;
 	name: string;
@@ -39,8 +29,6 @@ export interface WCACompetition {
 	event_ids: string[];
 	date_range: string;
 	time_until_registration: string;
-	delegates: WCAPerson[];
-	organizers: WCAPerson[];
 	class: 'competition';
 }
 

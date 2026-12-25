@@ -10,7 +10,7 @@ vi.mock('$lib/server/cache/coalesce', () => ({
 }));
 import { parseLinkHeader, WCAApiError, fetchCompetitions, fetchWCIF } from './client';
 import { wcaBudget } from './request-budget';
-import { getCache } from '$lib/server/cache';
+import { getCache, setCache } from '$lib/server/cache';
 import { makeCompetition, makeWCIF } from '$lib/test-utils/fixtures';
 
 const WCA_API_BASE = 'https://www.worldcubeassociation.org/api/v0';
@@ -214,6 +214,18 @@ describe('fetchCompetitions', () => {
 		expect(result).toHaveLength(3);
 		expect(result.map((c) => c.id)).toEqual(['Comp1', 'Comp2', 'Comp3']);
 		expect(fetch).toHaveBeenCalledTimes(3);
+	});
+
+	it('drops delegate and organizer profiles before caching', async () => {
+		const comp = makeCompetition({ id: 'Comp1' });
+		const people = [{ id: 1, name: 'Someone', avatar: { url: 'https://example.com/a.jpg' } }];
+		vi.mocked(fetch).mockReturnValueOnce(
+			mockFetchResponse([{ ...comp, delegates: people, organizers: people }])
+		);
+
+		const result = await fetchCompetitions({ start: '2025-08-01', end: '2025-08-31' });
+		expect(result).toEqual([comp]);
+		expect(setCache).toHaveBeenCalledWith('comps:2025-08-01:2025-08-31', [comp], 3600000);
 	});
 
 	it('stops at MAX_PAGES=20', async () => {

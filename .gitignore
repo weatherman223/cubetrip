@@ -21,6 +21,9 @@ Thumbs.db
 # Cache (SQLite cache dir at repo root — do NOT match src/lib/data/)
 /data/
 
+# Lint cache
+/.cache/
+
 # Vite
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*

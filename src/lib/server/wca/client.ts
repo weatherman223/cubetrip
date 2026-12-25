@@ -6,6 +6,9 @@ import { logger } from '$lib/server/logger';
 import { wcaBudget, WCA_DETAIL_LIMIT, WCA_LIST_LIMIT, WCA_WINDOW_MS } from './request-budget';
 
 const WCA_API_BASE = 'https://www.worldcubeassociation.org/api/v0';
+// WCA defaults to 25 per page. Every page counts against its 60 requests a minute,
+// so larger pages leave more of that allowance for competition details.
+const WCA_LIST_PAGE_SIZE = 100;
 
 export class WCAApiError extends Error {
 	constructor(
@@ -165,7 +168,7 @@ export async function fetchCompetitions(params: {
 		const MAX_PAGES = 20;
 		const all: WCACompetition[] = [];
 		let nextUrl: string | undefined =
-			`${WCA_API_BASE}/competitions?start=${params.start}&end=${params.end}`;
+			`${WCA_API_BASE}/competitions?start=${params.start}&end=${params.end}&per_page=${WCA_LIST_PAGE_SIZE}`;
 		let page = 0;
 
 		while (nextUrl) {

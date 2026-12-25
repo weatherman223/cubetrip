@@ -245,6 +245,15 @@ describe('fetchCompetitions', () => {
 		expect(fetch).toHaveBeenCalledTimes(1);
 	});
 
+	it('asks for 100 competitions per page to save request budget', async () => {
+		vi.mocked(fetch).mockReturnValueOnce(mockFetchResponse([makeCompetition()]));
+
+		await fetchCompetitions({ start: '2025-08-01', end: '2025-08-31' });
+		expect(vi.mocked(fetch).mock.calls[0][0]).toBe(
+			`${WCA_API_BASE}/competitions?start=2025-08-01&end=2025-08-31&per_page=100`
+		);
+	});
+
 	it('returns cached result on second call', async () => {
 		const cached = [makeCompetition({ id: 'CachedComp' })];
 		vi.mocked(getCache).mockReturnValueOnce(cached);

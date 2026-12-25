@@ -36,7 +36,7 @@ Pick a date → see open competitions → see flight costs or driving distance.
 ## WCA API
 
 - Base: https://www.worldcubeassociation.org/api/v0
-- /competitions?start=YYYY-MM-DD&end=YYYY-MM-DD — paginated 25/page
+- /competitions?start=YYYY-MM-DD&end=YYYY-MM-DD — paginated, 25/page by default (we request 100)
 - /competitions/:id/wcif/public — schedule, registration info, on-the-spot reg
 
 ## Reference

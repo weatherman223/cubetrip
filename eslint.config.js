@@ -8,6 +8,10 @@ import globals from 'globals';
 import ts from 'typescript-eslint';
 import svelteConfig from './svelte.config.js';
 
+// ESLint can only cache results if the config is serializable, and `vitePlugin`
+// holds a function. The linter doesn't read that key.
+const lintSvelteConfig = { ...svelteConfig, vitePlugin: undefined };
+
 const gitignorePath = path.resolve(import.meta.dirname, '.gitignore');
 
 export default defineConfig(
@@ -41,7 +45,7 @@ export default defineConfig(
 				projectService: true,
 				extraFileExtensions: ['.svelte'],
 				parser: ts.parser,
-				svelteConfig
+				svelteConfig: lintSvelteConfig
 			}
 		},
 		rules: {

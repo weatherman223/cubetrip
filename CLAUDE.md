@@ -43,6 +43,7 @@ Checks are cheap once and expensive when several agents repeat them. Keep the to
 - Run `npm run build` only after changing routes, config or dependencies. CI always builds.
 - With several agents, each worker runs only its affected tests, and one agent runs the full pass on the merged result.
 - Save long output to a file and search that, instead of running the command again.
+- Calls sent together can run one after another. Start anything slow, such as a live API probe or a CI wait, in the background so quick checks and file reads aren't stuck behind it.
 
 ## WCA API
 

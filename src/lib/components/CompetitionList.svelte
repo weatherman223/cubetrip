@@ -31,6 +31,7 @@
 		unit = 'miles',
 		flights = new Map(),
 		flightsLoading = false,
+		statusesLoading = false,
 		flightDayProgress = new Map(),
 		dataFetchedAt = null,
 		onRefresh = null,
@@ -60,6 +61,7 @@
 		unit?: string;
 		flights?: Map<string, ExtendedCompFlightData>;
 		flightsLoading?: boolean;
+		statusesLoading?: boolean;
 		flightDayProgress?: Map<string, { daysCompleted: number; totalDays: number }>;
 		dataFetchedAt?: string | null;
 		onRefresh?: ((compId: string) => void) | null;
@@ -134,6 +136,7 @@
 				{cheaperFromAltFlight}
 				flightFallbackUrl={primaryFlight?.fallbackUrl ?? flightData?.fallbackUrl ?? null}
 				flightLoading={flightsLoading && !isDriveable && !flightData}
+				statusLoading={statusesLoading}
 				flightDayProgress={dayProgress}
 				hasConflict={conflict}
 				nearestAirportIata={flightData?.nearestAirportIata ?? null}

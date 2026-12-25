@@ -74,8 +74,16 @@ const stmtSet = db.prepare(
 );
 const stmtDeleteByKey = db.prepare('DELETE FROM cache WHERE key = ?');
 const stmtClean = db.prepare('DELETE FROM cache WHERE expires_at < ?');
+// Answered from the primary key's index alone, without reading the (large) values.
+const stmtKeys = db.prepare('SELECT key FROM cache WHERE key >= ? AND key < ?').pluck();
 
-export function getCache<T>(key: string): T | null {
+export interface CacheEntry<T> {
+	value: T;
+	/** Epoch milliseconds; still valid at exactly this time. */
+	expiresAt: number;
+}
+
+export function getCacheEntry<T>(key: string): CacheEntry<T> | null {
 	const row = stmtGet.get(key) as
 		| { value: string; expires_at: number; version: number }
 		| undefined;
@@ -83,12 +91,24 @@ export function getCache<T>(key: string): T | null {
 	if (Date.now() > row.expires_at) return null;
 	if (row.version !== CACHE_SCHEMA_VERSION) return null; // stale schema → treat as miss
 	try {
-		return JSON.parse(row.value) as T;
+		return { value: JSON.parse(row.value) as T, expiresAt: row.expires_at };
 	} catch {
 		logger.warn({ key }, 'corrupted cache entry, deleting');
 		stmtDeleteByKey.run(key);
 		return null;
 	}
+}
+
+export function getCache<T>(key: string): T | null {
+	return getCacheEntry<T>(key)?.value ?? null;
+}
+
+/**
+ * Keys from `from` up to but not including `until`, expired rows included.
+ * A cheap way to find out what is worth reading when most lookups would miss.
+ */
+export function listCacheKeys(from: string, until: string): string[] {
+	return stmtKeys.all(from, until) as string[];
 }
 
 export function setCache<T>(key: string, value: T, ttlMs: number): void {

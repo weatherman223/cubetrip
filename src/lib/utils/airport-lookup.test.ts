@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { findNearestAirports, findNearbyAirports, searchAirports } from './airport-lookup';
+import { haversine } from './distance';
+import airports from '$lib/data/airports.json';
 
 describe('searchAirports', () => {
 	it('exact IATA match ranks first, case-insensitive', () => {
@@ -47,6 +49,30 @@ describe('findNearestAirports', () => {
 		const results = findNearestAirports(39.86, -104.6738, 5);
 		for (let i = 1; i < results.length; i++) {
 			expect(results[i].distanceKm).toBeGreaterThanOrEqual(results[i - 1].distanceKm);
+		}
+	});
+
+	it('matches sorting every airport by distance, anywhere on Earth', () => {
+		const spots: Array<[number, number]> = [
+			[90, 0],
+			[-90, 45],
+			[0, 180],
+			[0, -180],
+			[-17.75, 179.95]
+		];
+		for (let i = 0; i < 100; i++)
+			spots.push([((i * 37) % 170) - 85.05, ((i * 101) % 360) - 179.95]);
+		// Next to and exactly at airports, where distances are tiny or zero.
+		for (let i = 0; i < 4000; i += 400) {
+			spots.push([airports[i].latitude, airports[i].longitude]);
+		}
+		for (const [lat, lng] of spots) {
+			const sorted = airports
+				.map((a) => ({ iata: a.iata, km: haversine(lat, lng, a.latitude, a.longitude) }))
+				.sort((a, b) => a.km - b.km)
+				.slice(0, 20);
+			const found = findNearestAirports(lat, lng, 20);
+			expect(found.map((f) => ({ iata: f.airport.iata, km: f.distanceKm }))).toEqual(sorted);
 		}
 	});
 

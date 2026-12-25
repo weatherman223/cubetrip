@@ -1,2 +1,10 @@
-export { getCache, setCache, deleteCache, dbMode } from './db';
+export {
+	getCache,
+	getCacheEntry,
+	listCacheKeys,
+	setCache,
+	deleteCache,
+	dbMode,
+	type CacheEntry
+} from './db';
 export { TTL } from './constants';

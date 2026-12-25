@@ -8,7 +8,16 @@ import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { getCache, setCache, cleanExpired, initTable, ensureAutoVacuum, dbMode } from './db';
+import {
+	getCache,
+	getCacheEntry,
+	listCacheKeys,
+	setCache,
+	cleanExpired,
+	initTable,
+	ensureAutoVacuum,
+	dbMode
+} from './db';
 
 const BASE_TIME = 1_700_000_000_000; // fixed base for predictable Date.now()
 
@@ -43,6 +52,22 @@ describe('cache db', () => {
 
 		const result = getCache(key);
 		expect(result).toBeNull();
+	});
+
+	it('getCacheEntry also says when the entry expires', () => {
+		const key = 'db-test:entry:' + Date.now();
+		setCache(key, 'value', 60_000);
+		expect(getCacheEntry(key)).toEqual({ value: 'value', expiresAt: BASE_TIME + 60_000 });
+		vi.advanceTimersByTime(60_001);
+		expect(getCacheEntry(key)).toBeNull();
+	});
+
+	it('listCacheKeys lists a range in order, without its end', () => {
+		for (const k of ['c', 'a', 'b', 'd']) setCache(`db-test:range:${k}`, 1, 60_000);
+		expect(listCacheKeys('db-test:range:a', 'db-test:range:c')).toEqual([
+			'db-test:range:a',
+			'db-test:range:b'
+		]);
 	});
 
 	it('setCache overwrites existing key with new value', () => {

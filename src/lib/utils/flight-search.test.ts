@@ -2597,8 +2597,11 @@ describe('fetchFlightsForCompetitions', () => {
 
 		const controller = new AbortController();
 		const pending: Array<{ reject: (err: unknown) => void }> = [];
+		const routeLookups = () =>
+			vi.mocked(global.fetch).mock.calls.filter(([url]) => url !== '/api/flights/cached');
 
-		global.fetch = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+		global.fetch = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+			if (url === '/api/flights/cached') return Promise.resolve({ ok: false } as Response);
 			return new Promise<Response>((_resolve, reject) => {
 				const entry = { reject };
 				pending.push(entry);
@@ -2651,17 +2654,174 @@ describe('fetchFlightsForCompetitions', () => {
 
 		// Wait for the initial pool of 5 workers to issue their fetches.
 		await new Promise((r) => setTimeout(r, 0));
-		expect(global.fetch).toHaveBeenCalledTimes(5);
+		expect(routeLookups()).toHaveLength(5);
 
 		controller.abort();
 		const result = await searchPromise;
 
 		// Remaining 5 priority comps and the deferred comp were never started.
-		expect(global.fetch).toHaveBeenCalledTimes(5);
+		expect(routeLookups()).toHaveLength(5);
 		expect(onUpdate).not.toHaveBeenCalled();
 		expect(result.size).toBe(0);
 		// Abort did not emit bogus 'error' route events.
 		expect(routeEvents).not.toContain('error');
+	});
+
+	describe('with flights already cached on the server', () => {
+		const makeComps = (n: number) =>
+			Array.from({ length: n }, (_, i) => makeEnrichedCompetition({ id: `Comp${i}` }));
+		const batchUrl = '/api/flights/cached';
+		const routeLookups = () =>
+			vi
+				.mocked(global.fetch)
+				.mock.calls.map(([url]) => String(url))
+				.filter((url) => url !== batchUrl);
+
+		/** Serves flights for every route, from the batch when `isCached` says so. */
+		function serve(isCached: (destination: string) => boolean, batchStatus = 200) {
+			const fares: Record<string, number> = { LAX: 200, SFO: 150 };
+			const answer = (origin: string, destination: string) => ({
+				flights: [makeFlightResult({ origin, destination, price: fares[destination] })],
+				fetchedAt: '2025-08-14T00:00:00Z',
+				fallbackUrl: `https://google.test/${origin}-${destination}`,
+				pricingMode: 'round-trip-total'
+			});
+			global.fetch = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+				if (url !== batchUrl) {
+					const p = new URL(String(url), 'http://localhost').searchParams;
+					return new Response(JSON.stringify(answer(p.get('origin')!, p.get('destination')!)));
+				}
+				const { origins, firstDay, lastDay, trips } = JSON.parse(init!.body as string);
+				const answers = [];
+				for (const trip of trips)
+					for (const origin of origins)
+						for (const airport of trip.airports.filter(isCached))
+							for (let day = firstDay; day <= lastDay; day++)
+								answers.push({
+									route: `${origin}:${airport}:${shiftDate(trip.startDate, -day)}:${trip.returnDate}`,
+									status: 200,
+									body: answer(origin, airport),
+									expiresInMs: 60_000
+								});
+				return new Response(JSON.stringify({ answers }), { status: batchStatus });
+			});
+		}
+
+		function search(comps: ReturnType<typeof makeComps>, days = 3) {
+			const onUpdate = vi.fn();
+			const onDayProgress = vi.fn();
+			const onRouteEvent = vi.fn();
+			const distances = new Map(comps.map((c) => [c.id, 2000]));
+			const done = fetchFlightsForCompetitions(
+				comps,
+				['DEN'],
+				distances,
+				500,
+				onUpdate,
+				days,
+				onDayProgress,
+				false,
+				onRouteEvent
+			);
+			return { done, onUpdate, onDayProgress, onRouteEvent };
+		}
+
+		it('finds the same flights without a single route lookup', async () => {
+			const comps = makeComps(30);
+			serve(() => false);
+			const expected = await search(comps).done;
+			expect(routeLookups().length).toBeGreaterThan(0);
+
+			serve(() => true);
+			const { done, onRouteEvent, onDayProgress } = search(comps);
+			expect(await done).toEqual(expected);
+			expect(routeLookups()).toEqual([]);
+			// The live feed and day counters only follow lookups that take time.
+			expect(onRouteEvent).not.toHaveBeenCalled();
+			expect(onDayProgress).not.toHaveBeenCalled();
+		});
+
+		it('shows them a few competitions at a time, with a pause in between', async () => {
+			serve(() => true);
+			const { done, onUpdate } = search(makeComps(60));
+			const sizes: number[] = [];
+			let paused = true;
+			onUpdate.mockImplementation((flights: Map<string, unknown>) => {
+				expect(paused).toBe(true);
+				paused = false;
+				setTimeout(() => (paused = true));
+				sizes.push(flights.size - (sizes.length ? sizes.reduce((a, b) => a + b) : 0));
+			});
+			const result = await done;
+			expect(result.size).toBe(60);
+			expect(sizes.reduce((a, b) => a + b)).toBe(60);
+			expect(sizes.length).toBeLessThan(10);
+			expect(Math.max(...sizes)).toBeLessThan(30);
+		});
+
+		it('does not pause in a hidden tab, where timers are slowed down', async () => {
+			vi.stubGlobal('document', { hidden: true });
+			try {
+				serve(() => true);
+				const { done, onUpdate } = search(makeComps(40));
+				expect((await done).size).toBe(40);
+				expect(onUpdate).toHaveBeenCalledTimes(1);
+			} finally {
+				vi.unstubAllGlobals();
+			}
+		});
+
+		it('looks up only the routes that are not cached', async () => {
+			serve((airport) => airport === 'LAX');
+			const { done, onUpdate } = search(makeComps(1), 2);
+			const flight = (await done).get('Comp0');
+			expect(flight?.primary?.flight.destination).toBe('LAX');
+			expect(flight?.cheaperAlt?.flight.destination).toBe('SFO');
+			expect(routeLookups()).toHaveLength(2);
+			expect(routeLookups().every((url) => url.includes('destination=SFO'))).toBe(true);
+			expect(onUpdate).toHaveBeenCalledTimes(1);
+		});
+
+		it('falls back to looking up every route when the batch fails', async () => {
+			const comps = makeComps(3);
+			serve(() => false);
+			const expected = await search(comps).done;
+			const lookups = routeLookups().length;
+
+			serve(() => true, 500);
+			expect(await search(comps).done).toEqual(expected);
+			expect(routeLookups()).toHaveLength(lookups);
+		});
+
+		it('reports a cached failure like a failed lookup', async () => {
+			global.fetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+				const [trip] = JSON.parse(init!.body as string).trips;
+				const answers = ['LAX', 'SFO'].map((airport) => ({
+					route: `DEN:${airport}:${shiftDate(trip.startDate, -1)}:${trip.returnDate}`,
+					status: 503,
+					body: { error: 'x', fallbackUrl: `https://google.test/${airport}` },
+					expiresInMs: 60_000
+				}));
+				return new Response(JSON.stringify({ answers }));
+			});
+			const flight = (await search(makeComps(1), 1).done).get('Comp0');
+			expect(flight?.primary).toBeNull();
+			expect(flight?.fallbackUrl).toBe('https://google.test/LAX');
+			expect(flight?.failedAirports?.map((f) => f.destination)).toEqual(['LAX', 'SFO']);
+			expect(routeLookups()).toEqual([]);
+		});
+
+		it('refreshing one competition skips the cache and wins over an earlier batch', async () => {
+			const [comp] = makeComps(1);
+			const cachedFlights = { ready: vi.fn(), get: vi.fn() };
+			serve(() => true);
+			await searchFlightsForComp(comp, ['DEN'], 1, true, undefined, undefined, undefined, {
+				cachedFlights
+			});
+			expect(cachedFlights.get).not.toHaveBeenCalled();
+			expect(routeLookups().length).toBeGreaterThan(0);
+			expect(routeLookups().every((url) => url.includes('nocache=1'))).toBe(true);
+		});
 	});
 
 	describe('while WCIF details are still loading', () => {
@@ -2695,15 +2855,13 @@ describe('fetchFlightsForCompetitions', () => {
 				1,
 				undefined,
 				skipClosed,
-				undefined,
+				({ kind, compId }) => {
+					if (kind !== 'start' || started.some((s) => s.id === compId)) return;
+					const hadDetails = comps.find((c) => c.id === compId)?.wcif !== null;
+					started.push({ id: compId, hadDetails });
+				},
 				signal,
-				{
-					detailsPending: pending,
-					getCompOptions: (c) => {
-						started.push({ id: c.id, hadDetails: c.wcif !== null });
-						return {};
-					}
-				}
+				{ detailsPending: pending }
 			);
 			return { started, promise };
 		}

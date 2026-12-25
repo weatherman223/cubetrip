@@ -1,4 +1,5 @@
 import type { EnrichedCompetition, WCIFPublicData } from '$lib/server/wca/types';
+import { untilAnswered } from './connection.svelte';
 import { enrichWCIF } from './enrich-wcif';
 
 const MAX_CONCURRENT_WCIF = 6;
@@ -85,9 +86,9 @@ export async function retryUnknownComps(
 				while (cursor < remaining.length && !stopAttempt && !signal?.aborted) {
 					const id = remaining[cursor++];
 					try {
-						const res = await fetch(
-							`/api/wcif/${encodeURIComponent(id)}`,
-							signal ? { signal } : undefined
+						const res = await untilAnswered(
+							() => fetch(`/api/wcif/${encodeURIComponent(id)}`, signal ? { signal } : undefined),
+							{ signal, patient: true }
 						);
 						if (!res.ok) {
 							if (res.status === 429) {

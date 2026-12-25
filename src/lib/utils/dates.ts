@@ -6,6 +6,28 @@ export function toYMD(d: Date): string {
 	return `${y}-${m}-${day}`;
 }
 
+// Building an Intl.DateTimeFormat costs about 5x more than using one, and the UI
+// converts times for every flight of every competition on each search update.
+const venueFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function getVenueFormatter(timeZone: string): Intl.DateTimeFormat {
+	let formatter = venueFormatters.get(timeZone);
+	if (!formatter) {
+		formatter = new Intl.DateTimeFormat('en-CA', {
+			timeZone,
+			year: 'numeric',
+			month: '2-digit',
+			day: '2-digit',
+			hour: '2-digit',
+			minute: '2-digit',
+			second: '2-digit',
+			hour12: false
+		});
+		venueFormatters.set(timeZone, formatter);
+	}
+	return formatter;
+}
+
 /**
  * Convert a UTC instant (ISO string, e.g. WCIF's "2026-08-15T14:00:00Z") into
  * the given IANA timezone's wall-clock time as a naive "YYYY-MM-DDTHH:MM:SS"
@@ -15,16 +37,7 @@ export function toYMD(d: Date): string {
  */
 export function utcToVenueLocal(isoUtc: string, timeZone: string): string {
 	try {
-		const parts = new Intl.DateTimeFormat('en-CA', {
-			timeZone,
-			year: 'numeric',
-			month: '2-digit',
-			day: '2-digit',
-			hour: '2-digit',
-			minute: '2-digit',
-			second: '2-digit',
-			hour12: false
-		}).formatToParts(new Date(isoUtc));
+		const parts = getVenueFormatter(timeZone).formatToParts(new Date(isoUtc));
 		const get = (type: Intl.DateTimeFormatPartTypes) =>
 			parts.find((p) => p.type === type)?.value ?? '00';
 		// Some ICU versions format midnight as "24" with hour12: false.

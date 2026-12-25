@@ -85,6 +85,20 @@ describe('utcToVenueLocal', () => {
 		expect(utcToVenueLocal('2026-08-15T14:00:00Z', 'Not/AZone')).toBe('2026-08-15T14:00:00Z');
 	});
 
+	it('reuses one formatter per timezone', () => {
+		const format = vi.spyOn(Intl.DateTimeFormat.prototype, 'formatToParts');
+		try {
+			utcToVenueLocal('2026-08-15T14:00:00Z', 'Asia/Tokyo');
+			utcToVenueLocal('2026-01-15T14:00:00Z', 'Asia/Tokyo');
+			utcToVenueLocal('2026-08-15T14:00:00Z', 'Asia/Seoul');
+			const [tokyo, tokyoAgain, seoul] = format.mock.contexts;
+			expect(tokyoAgain).toBe(tokyo);
+			expect(seoul).not.toBe(tokyo);
+		} finally {
+			format.mockRestore();
+		}
+	});
+
 	it('formats midnight as 00, not 24', () => {
 		// 05:00Z = midnight in Denver (MDT, UTC-6)... use a case landing exactly on 00:xx
 		expect(utcToVenueLocal('2026-08-15T06:00:00Z', 'America/Denver')).toBe('2026-08-15T00:00:00');

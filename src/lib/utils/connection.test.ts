@@ -7,6 +7,8 @@ describe('untilAnswered', () => {
 	beforeEach(() => {
 		vi.useFakeTimers();
 		vi.stubGlobal('window', new EventTarget());
+		// Only the check whether the server answers at all uses fetch here.
+		vi.stubGlobal('fetch', vi.fn(LOST));
 	});
 
 	afterEach(async () => {
@@ -146,13 +148,57 @@ describe('untilAnswered', () => {
 		}
 	});
 
-	it('gives up on one request that keeps failing while others are answered', async () => {
-		const start = Date.now();
-		const result = track(untilAnswered(LOST, { patient: true }));
-		const others = setInterval(() => void untilAnswered(() => Promise.resolve('answer')), 500);
-		await vi.advanceTimersByTimeAsync(120_000);
-		clearInterval(others);
-		expect(result.error).toBeInstanceOf(TypeError);
-		expect(result.settledAt! - start).toBeLessThan(60_000);
+	describe('one request always fails while the server works', () => {
+		const answerAfter = (ms: number) => () => new Promise((r) => setTimeout(() => r('answer'), ms));
+
+		beforeEach(() => vi.stubGlobal('fetch', vi.fn(answerAfter(50))));
+
+		it('gives up on it after 5 tries, and slow answers to others are unaffected', async () => {
+			const start = Date.now();
+			const bad = vi.fn(LOST);
+			const badResult = track(untilAnswered(bad, { patient: true }));
+			const requests = Array.from({ length: 5 }, () => vi.fn(answerAfter(8000)));
+			const others = requests.map((r) => track(untilAnswered(r, { patient: true })));
+
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(badResult.error).toBeInstanceOf(TypeError);
+			expect(badResult.settledAt).toBe(start + 12_000);
+			expect(bad).toHaveBeenCalledTimes(5);
+			expect(others.map((o) => [o.value, o.settledAt])).toEqual(
+				Array(5).fill(['answer', start + 8000])
+			);
+			for (const r of requests) expect(r).toHaveBeenCalledTimes(1);
+		});
+
+		it('gives up when nobody else is being answered, with one shared check per round', async () => {
+			const start = Date.now();
+			const stuck = [1, 2, 3, 4, 5].map(() => track(untilAnswered(LOST, { patient: true })));
+			await vi.advanceTimersByTimeAsync(999);
+			expect(fetch).not.toHaveBeenCalled();
+			expect(connection.lost).toBe(true);
+
+			await vi.advanceTimersByTimeAsync(100);
+			expect(connection.lost).toBe(false);
+
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(stuck.map((r) => r.settledAt)).toEqual(Array(5).fill(start + 12_000));
+			expect(fetch).toHaveBeenCalledTimes(3);
+		});
+	});
+
+	it('does not give up in a real drop, however many late answers still arrive', async () => {
+		let online = false;
+		const request = () => (online ? Promise.resolve('answer') : LOST());
+		for (let s = 1; s <= 20; s++) {
+			void untilAnswered(() => new Promise((r) => setTimeout(() => r('late'), s * 1000)));
+		}
+		await vi.advanceTimersByTimeAsync(100);
+		const result = track(untilAnswered(request, { patient: true }));
+		await vi.advanceTimersByTimeAsync(15 * 60_000);
+		expect(result.settledAt).toBeUndefined();
+
+		online = true;
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(result.value).toBe('answer');
 	});
 });

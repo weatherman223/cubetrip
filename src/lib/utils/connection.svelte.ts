@@ -8,8 +8,8 @@ const PATIENT_LIMIT_MS = 30 * 60_000;
 const MAX_DELAY_MS = 5000;
 /** Failures further apart than this are separate outages, e.g. before and after the laptop slept. */
 const SAME_OUTAGE_MS = 5 * 60_000;
-/** If others get answers in between and one request still fails this often, it isn't the connection. */
-const MAX_FAILURES_WHILE_OTHERS_WORK = 10;
+/** The server answered this many checks while a request kept failing: it isn't the connection. */
+const MAX_ANSWERED_CHECKS = 3;
 
 /** `lost` is true while a request is waiting for the connection, so the page can say so. */
 export const connection = $state({ lost: false });
@@ -17,8 +17,31 @@ export const connection = $state({ lost: false });
 // Shared by all requests, so they give up together instead of each waiting out its own limit.
 let lostSince: number | null = null;
 let lastFailureAt = 0;
-let answers = 0;
 let waiting = 0;
+let check: Promise<boolean> | null = null;
+
+function connectionWorks() {
+	lostSince = null;
+	connection.lost = false;
+}
+
+/**
+ * Whether our server answers anything at all. Other requests can't tell us: when every search
+ * worker is stuck on a request that always fails, nobody else is being answered, exactly as in
+ * a real drop. Shared, so many waiting requests send a single check.
+ */
+function serverAnswers(): Promise<boolean> {
+	check ??= fetch('/api/health', { cache: 'no-store' })
+		.then(
+			() => {
+				connectionWorks();
+				return true;
+			},
+			() => false
+		)
+		.finally(() => (check = null));
+	return check;
+}
 
 /** Resolves true after `ms` or when the browser reports it is back online, false on abort. */
 function waitForConnection(ms: number, signal?: AbortSignal): Promise<boolean> {
@@ -51,19 +74,14 @@ export async function untilAnswered<T>(
 	{ signal, patient = false }: { signal?: AbortSignal; patient?: boolean } = {}
 ): Promise<T> {
 	let failures = 0;
-	let failuresWhileOthersWork = 0;
-	let answersSeen = answers;
+	let answeredChecks = 0;
 	try {
 		for (;;) {
 			const sentAt = Date.now();
 			try {
 				const result = await request();
 				// A late answer to something sent before the drop doesn't mean it is over.
-				if (sentAt >= lastFailureAt) {
-					answers++;
-					lostSince = null;
-					connection.lost = false;
-				}
+				if (sentAt >= lastFailureAt) connectionWorks();
 				return result;
 			} catch (err) {
 				const name = err instanceof Error ? err.name : '';
@@ -73,14 +91,14 @@ export async function untilAnswered<T>(
 				const now = Date.now();
 				if (lostSince === null || now - lastFailureAt > SAME_OUTAGE_MS) lostSince = now;
 				lastFailureAt = now;
-				if (answers !== answersSeen) failuresWhileOthersWork++;
-				answersSeen = answers;
 
 				const msLeft = lostSince + (patient ? PATIENT_LIMIT_MS : SHORT_LIMIT_MS) - now;
-				if (msLeft <= 0 || failuresWhileOthersWork > MAX_FAILURES_WHILE_OTHERS_WORK) throw err;
+				if (msLeft <= 0 || answeredChecks >= MAX_ANSWERED_CHECKS) throw err;
 
 				if (failures === 0) waiting++;
-				connection.lost = true;
+				// Not after the first failure: most of those are answered on the next try.
+				else void serverAnswers().then((ok) => ok && answeredChecks++);
+				if (answeredChecks === 0) connection.lost = true;
 				const delay = Math.min(msLeft, MAX_DELAY_MS, 1000 * 2 ** failures++);
 				if (!(await waitForConnection(delay, signal))) {
 					// Cancelled: whatever starts next gets its full waiting time.

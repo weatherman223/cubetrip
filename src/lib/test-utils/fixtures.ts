@@ -28,8 +28,6 @@ export function makeCompetition(overrides: Partial<WCACompetition> = {}): WCACom
 		event_ids: ['333', '222', '444'],
 		date_range: 'Aug 15 - 16, 2025',
 		time_until_registration: '',
-		delegates: [],
-		organizers: [],
 		class: 'competition',
 		...overrides
 	};

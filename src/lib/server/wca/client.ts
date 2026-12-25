@@ -148,6 +148,16 @@ async function wcaFetch<T>(
 	throw lastError!;
 }
 
+type RawCompetition = WCACompetition & { delegates?: unknown; organizers?: unknown };
+
+/**
+ * Drop delegate and organizer profiles. The app never shows them, and they are
+ * over 80% of the list payload we would otherwise cache and send to the browser.
+ */
+function withoutPeople({ delegates, organizers, ...competition }: RawCompetition): WCACompetition {
+	return competition;
+}
+
 /**
  * Fetch all competitions within a date range, following Link header pagination.
  * @param params.start — Start date in YYYY-MM-DD format
@@ -173,10 +183,10 @@ export async function fetchCompetitions(params: {
 				logger.warn({ maxPages: MAX_PAGES }, 'WCA pagination cap reached, truncating');
 				break;
 			}
-			const result: { data: WCACompetition[]; links: Record<string, string> } = await wcaFetch<
-				WCACompetition[]
+			const result: { data: RawCompetition[]; links: Record<string, string> } = await wcaFetch<
+				RawCompetition[]
 			>(nextUrl, WCA_LIST_LIMIT);
-			all.push(...result.data);
+			all.push(...result.data.map(withoutPeople));
 			const next = result.links.next;
 			if (next && !next.startsWith(WCA_API_BASE)) {
 				logger.warn({ url: next }, 'ignoring unexpected pagination URL');

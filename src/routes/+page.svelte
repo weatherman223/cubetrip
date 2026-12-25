@@ -1689,6 +1689,7 @@
 				{flights}
 				{filteredFlights}
 				{flightsLoading}
+				statusesLoading={wcifRetriesInFlight}
 				{flightDayProgress}
 				{dataFetchedAt}
 				onRefresh={refreshCompetition}

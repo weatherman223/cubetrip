@@ -498,7 +498,8 @@
 						activeEvents: activeEventsByComp.get(c.id),
 						leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
 					}),
-					detailsPending: () => wcifRetriesInFlight
+					detailsPending: () => wcifRetriesInFlight,
+					getRank: getScreenRank
 				}
 			).then(() => {
 				if (gen === flightGeneration) {
@@ -582,6 +583,7 @@
 			{
 				targetIds,
 				signal: controller.signal,
+				getRank: getScreenRank,
 				onRateLimitChange: (limited) => {
 					if (gen !== retryGeneration) return;
 					wcifRateLimited = limited;
@@ -682,6 +684,11 @@
 
 		return result;
 	});
+
+	// Details and flights load in the order the cards appear. Untracked so that
+	// re-sorting or filtering changes what loads next without restarting a search.
+	const screenRank = $derived(new Map(filteredCompetitions.map((c, i) => [c.id, i])));
+	const getScreenRank = () => untrack(() => screenRank);
 
 	const closedCount = $derived(
 		locationFilteredCompetitions.filter((c) => c.wcif?.registrationStatus === 'closed').length

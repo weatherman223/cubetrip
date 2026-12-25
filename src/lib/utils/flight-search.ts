@@ -4,6 +4,7 @@ import type { AirportFlight, CompFlightData, FailedAirportProbe } from '$lib/typ
 import { findNearestAirports } from './airport-lookup';
 import { addMinutesToLocal, computeEffectiveWindow, getMissedEvents } from './enrich-wcif';
 import { serializeSegmentsParam } from './flight-segments';
+import { findTopOnScreen, type ScreenRank } from './screen-order';
 
 interface FlightApiResponse extends FlightSearchResult {
 	fallbackUrl?: string;
@@ -122,6 +123,8 @@ export interface FlightSearchOptions {
 	 * wait their turn instead of being searched without a schedule or status.
 	 */
 	detailsPending?: () => boolean;
+	/** Current screen order, read at every pick so fares load from the top card down. */
+	getRank?: () => ScreenRank;
 }
 
 /**
@@ -1364,13 +1367,14 @@ export async function fetchFlightsForCompetitions(
 
 	const takeNext = async (bucket: EnrichedCompetition[]): Promise<EnrichedCompetition | null> => {
 		while (bucket.length > 0 && !signal?.aborted) {
-			let idx = bucket.findIndex((c) => c.wcif !== null);
+			const rank = options?.getRank?.();
+			let idx = findTopOnScreen(bucket, rank, (c) => c.wcif !== null);
 			if (idx === -1) {
 				if (options?.detailsPending?.()) {
 					await abortableSleep(DETAILS_POLL_MS, signal);
 					continue;
 				}
-				idx = 0;
+				idx = findTopOnScreen(bucket, rank);
 			}
 			const [comp] = bucket.splice(idx, 1);
 			if (bucket === priority && isClosed(comp)) {

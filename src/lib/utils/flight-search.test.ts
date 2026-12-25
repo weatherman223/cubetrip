@@ -2683,7 +2683,15 @@ describe('fetchFlightsForCompetitions', () => {
 		function run(
 			comps: ReturnType<typeof comp>[],
 			pending: () => boolean,
-			{ skipClosed = false, signal }: { skipClosed?: boolean; signal?: AbortSignal } = {}
+			{
+				skipClosed = false,
+				signal,
+				getRank
+			}: {
+				skipClosed?: boolean;
+				signal?: AbortSignal;
+				getRank?: () => ReadonlyMap<string, number>;
+			} = {}
 		) {
 			const started: Array<{ id: string; hadDetails: boolean }> = [];
 			const promise = fetchFlightsForCompetitions(
@@ -2699,6 +2707,7 @@ describe('fetchFlightsForCompetitions', () => {
 				signal,
 				{
 					detailsPending: pending,
+					getRank,
 					getCompOptions: (c) => {
 						started.push({ id: c.id, hadDetails: c.wcif !== null });
 						return {};
@@ -2781,6 +2790,66 @@ describe('fetchFlightsForCompetitions', () => {
 			await vi.advanceTimersByTimeAsync(0);
 			expect((await promise).size).toBe(0);
 			expect(started).toEqual([]);
+		});
+
+		describe('screen order', () => {
+			const rankOf = (ids: string[]) => new Map(ids.map((id, i) => [id, i]));
+			const open = (id: string) => comp(id, details('open'));
+
+			it('searches from the top card down, then comps hidden by a filter', async () => {
+				const { started, promise } = run(
+					[open('Hidden1'), open('C'), open('Hidden2'), open('A'), open('B')],
+					() => false,
+					{ getRank: () => rankOf(['A', 'B', 'C']) }
+				);
+				await vi.runAllTimersAsync();
+				expect((await promise).size).toBe(5);
+				expect(started.map((s) => s.id)).toEqual(['A', 'B', 'C', 'Hidden1', 'Hidden2']);
+			});
+
+			it('follows a new order mid-search without repeating or dropping comps', async () => {
+				const ids = Array.from({ length: 10 }, (_, i) => `Comp${i}`);
+				let rank = rankOf(ids);
+				const { started, promise } = run(ids.map(open), () => false, { getRank: () => rank });
+				rank = rankOf([...ids].reverse()); // the first 5 are already picked
+				await vi.runAllTimersAsync();
+				expect((await promise).size).toBe(10);
+				expect(started.map((s) => s.id)).toEqual([...ids.slice(0, 5), ...ids.slice(5).reverse()]);
+			});
+
+			it('holds the top card until its details arrive, without blocking the cards below', async () => {
+				const top = comp('Top', null);
+				const { started, promise } = run([open('Below'), top], () => true, {
+					getRank: () => rankOf(['Top', 'Below'])
+				});
+				await vi.advanceTimersByTimeAsync(5000);
+				expect(started.map((s) => s.id)).toEqual(['Below']);
+
+				top.wcif = details('open');
+				await vi.advanceTimersByTimeAsync(1000);
+				await promise;
+				expect(started[1]).toEqual({ id: 'Top', hadDetails: true });
+			});
+
+			it('uses screen order for comps whose details never arrive', async () => {
+				const { started, promise } = run([comp('B', null), comp('A', null)], () => false, {
+					getRank: () => rankOf(['A', 'B'])
+				});
+				await vi.runAllTimersAsync();
+				await promise;
+				expect(started.map((s) => s.id)).toEqual(['A', 'B']);
+			});
+
+			it('still searches closed comps last, even when shown at the top', async () => {
+				const { started, promise } = run(
+					[open('Open'), comp('Closed', details('closed'))],
+					() => false,
+					{ getRank: () => rankOf(['Closed', 'Open']) }
+				);
+				await vi.runAllTimersAsync();
+				await promise;
+				expect(started.map((s) => s.id)).toEqual(['Open', 'Closed']);
+			});
 		});
 	});
 });

@@ -1,5 +1,6 @@
 import type { EnrichedCompetition, WCIFPublicData } from '$lib/server/wca/types';
 import { enrichWCIF } from './enrich-wcif';
+import { findTopOnScreen, type ScreenRank } from './screen-order';
 
 const MAX_CONCURRENT_WCIF = 6;
 const MAX_RETRIES = 3;
@@ -12,6 +13,8 @@ export interface WcifRetryOptions {
 	signal?: AbortSignal;
 	/** Called when pausing/resuming due to upstream 429 rate-limit responses. */
 	onRateLimitChange?: (limited: boolean) => void;
+	/** Current screen order, read at every pick so details load from the top card down. */
+	getRank?: () => ScreenRank;
 }
 
 function abortableDelay(ms: number, signal?: AbortSignal): Promise<boolean> {
@@ -51,7 +54,7 @@ export async function retryUnknownComps(
 	onUpdate: (comps: EnrichedCompetition[]) => void,
 	options?: WcifRetryOptions
 ): Promise<void> {
-	const { targetIds, signal, onRateLimitChange } = options ?? {};
+	const { targetIds, signal, onRateLimitChange, getRank } = options ?? {};
 	const unknown = competitions.filter(
 		(c) => c.wcif === null && (!targetIds || targetIds.has(c.id))
 	);
@@ -59,7 +62,7 @@ export async function retryUnknownComps(
 
 	let errorAttempt = 0;
 	let rateLimitRounds = 0;
-	let remaining = unknown.map((c) => c.id);
+	let remaining = unknown;
 	let nextWaitMs = 0;
 	let waitingForRateLimit = false;
 
@@ -72,21 +75,20 @@ export async function retryUnknownComps(
 				if (!slept) break;
 			}
 
-			const stillFailing: string[] = [];
+			const stillFailing: EnrichedCompetition[] = [];
 			let pendingFlush = false;
 			let resolvedInAttempt = 0;
 			let sawRateLimit = false;
 			let stopAttempt = false;
 			let rateLimitWaitMs = 0;
-			let cursor = 0;
 			const workerCount = Math.min(MAX_CONCURRENT_WCIF, remaining.length);
 
 			const workers = Array.from({ length: workerCount }, async () => {
-				while (cursor < remaining.length && !stopAttempt && !signal?.aborted) {
-					const id = remaining[cursor++];
+				while (remaining.length > 0 && !stopAttempt && !signal?.aborted) {
+					const [comp] = remaining.splice(findTopOnScreen(remaining, getRank?.()), 1);
 					try {
 						const res = await fetch(
-							`/api/wcif/${encodeURIComponent(id)}`,
+							`/api/wcif/${encodeURIComponent(comp.id)}`,
 							signal ? { signal } : undefined
 						);
 						if (!res.ok) {
@@ -98,24 +100,21 @@ export async function retryUnknownComps(
 									parseRetryAfterMs(res.headers?.get?.('Retry-After') ?? null)
 								);
 							}
-							stillFailing.push(id);
+							stillFailing.push(comp);
 							continue;
 						}
 						const { wcif } = (await res.json()) as { wcif: WCIFPublicData };
 						if (signal?.aborted) break;
-						const comp = competitions.find((c) => c.id === id);
-						if (comp) {
-							comp.wcif = enrichWCIF(comp.cancelled_at, wcif);
-							pendingFlush = true;
-							resolvedInAttempt++;
-							if (resolvedInAttempt % MAX_CONCURRENT_WCIF === 0 && pendingFlush) {
-								pendingFlush = false;
-								onUpdate([...competitions]);
-							}
+						comp.wcif = enrichWCIF(comp.cancelled_at, wcif);
+						pendingFlush = true;
+						resolvedInAttempt++;
+						if (resolvedInAttempt % MAX_CONCURRENT_WCIF === 0 && pendingFlush) {
+							pendingFlush = false;
+							onUpdate([...competitions]);
 						}
 					} catch {
 						if (signal?.aborted) break;
-						stillFailing.push(id);
+						stillFailing.push(comp);
 					}
 				}
 			});
@@ -123,13 +122,9 @@ export async function retryUnknownComps(
 			await Promise.all(workers);
 			if (signal?.aborted) break;
 
-			// Any IDs not yet pulled when a worker triggered stopAttempt carry over to the next round
-			while (cursor < remaining.length) {
-				stillFailing.push(remaining[cursor++]);
-			}
-
 			if (pendingFlush) onUpdate([...competitions]);
-			remaining = stillFailing;
+			// Any not yet pulled when a worker triggered stopAttempt carry over to the next round
+			remaining = [...stillFailing, ...remaining];
 			if (remaining.length === 0) break;
 
 			if (sawRateLimit) {

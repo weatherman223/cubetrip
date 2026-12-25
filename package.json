@@ -46,7 +46,7 @@
 		"vitest": "^4.1.1"
 	},
 	"simple-git-hooks": {
-		"pre-commit": "npx lint-staged"
+		"pre-commit": "[ -x node_modules/.bin/lint-staged ] || { echo 'Dependencies are missing. Run: bash scripts/setup-worktree.sh' >&2; exit 1; }; node_modules/.bin/lint-staged"
 	},
 	"lint-staged": {
 		"*.{js,ts,svelte}": [

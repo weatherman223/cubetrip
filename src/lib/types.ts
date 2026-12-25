@@ -46,4 +46,8 @@ export interface CompFlightData {
 	returnRoundTripUrl?: string | null;
 	returnError?: string | null;
 	currency?: string;
+	/** What these fares were searched with (`getFlightSearchKey`). */
+	searchKey?: string;
+	/** When the first of the server's answers behind these fares expires, in epoch ms. */
+	staleAt?: number;
 }

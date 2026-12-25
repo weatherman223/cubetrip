@@ -4,6 +4,7 @@ import type { AirportFlight, CompFlightData, FailedAirportProbe } from '$lib/typ
 import { findNearestAirports } from './airport-lookup';
 import { addMinutesToLocal, computeEffectiveWindow, getMissedEvents } from './enrich-wcif';
 import { serializeSegmentsParam } from './flight-segments';
+import { EMPTY_ROUTE_TTL_MS, FARE_TTL_MS } from './flight-ttl';
 
 interface FlightApiResponse extends FlightSearchResult {
 	fallbackUrl?: string;
@@ -122,6 +123,8 @@ export interface FlightSearchOptions {
 	 * wait their turn instead of being searched without a schedule or status.
 	 */
 	detailsPending?: () => boolean;
+	/** Wait this long before the first request, so a burst of restarts sends only the last one. */
+	startDelayMs?: number;
 }
 
 /**
@@ -137,7 +140,7 @@ export interface FlightSearchOptions {
  */
 export type FetchFlightResult =
 	| { kind: 'hit'; result: AirportFlight; itineraries?: AirportFlight[] }
-	| { kind: 'empty'; fallbackUrl: string | null }
+	| { kind: 'empty'; fallbackUrl: string | null; fetchedAt?: string }
 	| { kind: 'error'; fallbackUrl: string | null };
 
 /**
@@ -369,7 +372,7 @@ export async function fetchFlightForAirport(
 	const { data } = outcome;
 	if (data.flights.length === 0) {
 		emit({ kind: 'empty', origin: homeAirport, destination: destIata, daysBefore });
-		return { kind: 'empty', fallbackUrl: data.fallbackUrl ?? null };
+		return { kind: 'empty', fallbackUrl: data.fallbackUrl ?? null, fetchedAt: data.fetchedAt };
 	}
 
 	const fallbackUrl = data.fallbackUrl ?? null;
@@ -454,8 +457,10 @@ async function searchSingleDay(
 	dayResult: DayResult | null;
 	fallbackUrl: string | null;
 	failedProbes: FailedAirportProbe[];
+	staleAt: number;
 }> {
 	let searched = 0;
+	let staleAt = Infinity;
 	const rawResults: AirportFlight[] = [];
 	const dayItineraries: AirportFlight[] = [];
 	const failedProbes: FailedAirportProbe[] = [];
@@ -495,6 +500,7 @@ async function searchSingleDay(
 				if (canRecordNoInventory) {
 					noInventory?.add(chunk[i].airport.iata);
 				}
+				staleAt = Math.min(staleAt, Date.parse(r.fetchedAt ?? '') + EMPTY_ROUTE_TTL_MS);
 				if (!fallbackUrl) fallbackUrl = r.fallbackUrl;
 			} else if (r.kind === 'error') {
 				// Transient — do NOT mark the destination as no-inventory, keep deep
@@ -507,6 +513,7 @@ async function searchSingleDay(
 				});
 				if (!fallbackUrl) fallbackUrl = r.fallbackUrl;
 			} else {
+				staleAt = Math.min(staleAt, Date.parse(r.result.fetchedAt) + FARE_TTL_MS);
 				rawResults.push(r.result);
 				dayItineraries.push(...(r.itineraries ?? [r.result]));
 				if (!fallbackUrl) fallbackUrl = r.result.fallbackUrl;
@@ -529,11 +536,11 @@ async function searchSingleDay(
 	}
 
 	if (signal?.aborted) {
-		return { dayResult: null, fallbackUrl: null, failedProbes: [] };
+		return { dayResult: null, fallbackUrl: null, failedProbes: [], staleAt };
 	}
 
 	if (rawResults.length === 0) {
-		return { dayResult: null, fallbackUrl, failedProbes };
+		return { dayResult: null, fallbackUrl, failedProbes, staleAt };
 	}
 
 	const primary = rawResults[0];
@@ -557,7 +564,8 @@ async function searchSingleDay(
 	return {
 		dayResult: { daysBefore, primary, cheaperAlt, nearestAirportIata, itineraries: dayItineraries },
 		fallbackUrl,
-		failedProbes
+		failedProbes,
+		staleAt
 	};
 }
 
@@ -568,6 +576,47 @@ function itineraryKey(item: AirportFlight): string {
 
 interface OriginDayResult extends DayResult {
 	origin: string;
+}
+
+/**
+ * Everything that decides which flights `searchFlightsForComp` requests and picks
+ * for a competition, so searches with equal keys give equal fares. Same-day return,
+ * departure buffer and leave-early only matter through the return date they lead to;
+ * the arrival buffer only matters once the schedule is known. `maxStops` is left out:
+ * the server ignores it except in the Google Flights link.
+ */
+export function getFlightSearchKey(
+	comp: EnrichedCompetition,
+	homeAirports: string[],
+	maxDaysBeforeComp: number,
+	options?: Omit<FlightSearchOptions, 'getCompOptions'>
+): string {
+	const startLocal = computeEffectiveWindow(comp, options?.activeEvents).startLocal;
+	return [
+		homeAirports,
+		maxDaysBeforeComp,
+		options?.currency?.toUpperCase() || 'USD',
+		Boolean(options?.allowSameDayArrival),
+		computeTargetReturnDate(comp, options),
+		startLocal && `${startLocal}-${options?.arrivalBufferMinutes ?? 0}`
+	].join('|');
+}
+
+/**
+ * Whether a competition's fares have to be searched (again): missing, loaded with
+ * other settings or another schedule, incomplete, or past the server's cache window.
+ */
+export function needsFlightSearch(
+	fares: CompFlightData | undefined,
+	searchKey: string,
+	now: number
+): boolean {
+	return (
+		!fares ||
+		fares.searchKey !== searchKey ||
+		(fares.failedAirports?.length ?? 0) > 0 ||
+		!(now < (fares.staleAt ?? 0))
+	);
 }
 
 export async function searchFlightsForComp(
@@ -608,6 +657,12 @@ export async function searchFlightsForComp(
 		};
 	}
 
+	const searchKey = getFlightSearchKey(comp, homeAirports, maxDaysBeforeComp, {
+		...options,
+		activeEvents,
+		leaveEarlyLocal
+	});
+	let staleAt = Infinity;
 	const userMax = Math.max(
 		MIN_DAYS_BEFORE,
 		Math.min(MAX_DAYS_BEFORE, Math.floor(maxDaysBeforeComp))
@@ -691,7 +746,12 @@ export async function searchFlightsForComp(
 		const thisDayResults: OriginDayResult[] = [];
 		for (const cfg of originConfigs) {
 			if (signal?.aborted) break;
-			const { dayResult, fallbackUrl, failedProbes } = await searchSingleDay(
+			const {
+				dayResult,
+				fallbackUrl,
+				failedProbes,
+				staleAt: dayStaleAt
+			} = await searchSingleDay(
 				cfg.allNearby,
 				cfg.origin,
 				shiftDate(comp.start_date, -daysBefore),
@@ -707,6 +767,7 @@ export async function searchFlightsForComp(
 			);
 			if (signal?.aborted) break;
 			recordFallback(fallbackUrl);
+			staleAt = Math.min(staleAt, dayStaleAt);
 			if (failedProbes.length > 0) allFailedProbes.push(...failedProbes);
 			if (dayResult) thisDayResults.push({ ...dayResult, origin: cfg.origin });
 		}
@@ -760,7 +821,9 @@ export async function searchFlightsForComp(
 			...(failedAirports.length > 0 ? { failedAirports } : {}),
 			itineraries: [],
 			returnDateUsed: returnDate,
-			currency
+			currency,
+			searchKey,
+			staleAt
 		};
 	}
 
@@ -871,7 +934,9 @@ export async function searchFlightsForComp(
 		...(failedAirports.length > 0 ? { failedAirports } : {}),
 		itineraries,
 		returnDateUsed: returnDate,
-		currency
+		currency,
+		searchKey,
+		staleAt
 	};
 }
 
@@ -1074,7 +1139,9 @@ export async function retryFailedAirportsForComp(
 		failedAirports: remainingFailed.length > 0 ? remainingFailed : undefined,
 		itineraries,
 		returnDateUsed: returnDate,
-		currency
+		currency,
+		// A merge can pick differently from a full search, so don't pass it off as one.
+		searchKey: undefined
 	};
 }
 
@@ -1411,6 +1478,7 @@ export async function fetchFlightsForCompetitions(
 		await Promise.all(workers);
 	};
 
+	if (options?.startDelayMs) await abortableSleep(options.startDelayMs, signal);
 	await runPhase(priority);
 	if (signal?.aborted) return newFlights;
 	await runPhase(deferred);

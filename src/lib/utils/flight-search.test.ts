@@ -329,7 +329,11 @@ describe('fetchFlightForAirport', () => {
 		global.fetch = vi.fn().mockResolvedValue(makeFetchResponse([], 'https://flights.google.com'));
 
 		const result = await fetchFlightForAirport('DEN', 'LAX', '2025-08-14', '2025-08-17');
-		expect(result).toEqual({ kind: 'empty', fallbackUrl: 'https://flights.google.com' });
+		expect(result).toEqual({
+			kind: 'empty',
+			fallbackUrl: 'https://flights.google.com',
+			fetchedAt: '2025-08-14T00:00:00Z'
+		});
 	});
 
 	it('fetch throws returns an error result with null fallbackUrl', async () => {

@@ -180,10 +180,12 @@ export const GET: RequestHandler = async ({ url }) => {
 	const failKey = `flights:fail:${keySuffix}`;
 
 	if (!skipCache) {
-		if (getCache<boolean>(emptyKey)) {
+		const emptySince = getCache<string | true>(emptyKey);
+		if (emptySince) {
 			return json({
 				flights: [],
-				fetchedAt: new Date().toISOString(),
+				// When the route was checked; rows written before that was stored hold `true`.
+				fetchedAt: emptySince === true ? new Date().toISOString() : emptySince,
 				fallbackUrl,
 				...rtExtra,
 				pricingMode
@@ -219,7 +221,7 @@ export const GET: RequestHandler = async ({ url }) => {
 		} else {
 			// Scrape succeeded but route has no inventory. Sticky — the client
 			// reads this as `empty` and skips the route on later days.
-			setCache(emptyKey, true, TTL.FLIGHTS_EMPTY);
+			setCache(emptyKey, result.fetchedAt, TTL.FLIGHTS_EMPTY);
 			deleteCache(failKey);
 		}
 

@@ -5,6 +5,8 @@
 	import { retryUnknownComps } from '$lib/utils/wcif-retry';
 	import {
 		fetchFlightsForCompetitions,
+		getFlightSearchKey,
+		needsFlightSearch,
 		searchFlightsForComp,
 		retryFailedAirportsForComp,
 		resolveOutboundSegments,
@@ -410,8 +412,9 @@
 	let flightGeneration = 0;
 	let flightAbortController: AbortController | null = null;
 
-	// Keyed via $derived so non-search changes (e.g. sortBy, unit, allowPartial,
+	// Keyed via $derived so non-search changes (e.g. sortBy, allowPartial,
 	// flights.set) produce the same string and don't tear down an active search.
+	// A change only searches the comps that need it (see searchPool below).
 	// Gated on !loading and !wcifRetriesInFlight so WCIF status (for closed-comp
 	// deferral) is settled before probing flights — unless WCIF hits WCA's rate
 	// limit, when flights start with whatever has loaded (see detailsPending).
@@ -425,7 +428,7 @@
 		const searchPool = locationFilteredCompetitions;
 		if (searchPool.length === 0) return '';
 		const additionalIatas = prefs.additionalHomeAirports.map((a) => a.iata).join(',');
-		return `${searchGeneration}:${searchPool.map((c) => c.id).join(',')}:${prefs.homeAirport}:${additionalIatas}:${prefs.maxDaysBeforeComp}:${prefs.skipClosedFlights}:${prefs.currency}:${prefs.allowSameDayArrival}:${prefs.allowSameDayReturn}:${prefs.arrivalBufferMinutes}:${prefs.departureBufferMinutes}`;
+		return `${searchGeneration}:${searchPool.map((c) => c.id).join(',')}:${prefs.homeAirport}:${additionalIatas}:${prefs.maxDaysBeforeComp}:${prefs.skipClosedFlights}:${prefs.currency}:${prefs.allowSameDayArrival}:${prefs.allowSameDayReturn}:${prefs.arrivalBufferMinutes}:${prefs.departureBufferMinutes}:${prefs.driveableRadius}:${prefs.unit}`;
 	});
 
 	// Trigger flight fetching when flightSearchKey changes.
@@ -439,9 +442,23 @@
 			const prefs = preferences.current;
 			const homeAirport = prefs.homeAirport;
 			if (!homeAirport) return;
-			const searchPool = locationFilteredCompetitions;
+			const homeAirports = [homeAirport, ...prefs.additionalHomeAirports.map((a) => a.iata)];
+			const pool = locationFilteredCompetitions;
+			const now = Date.now();
+			// Fares a new search would not change stay as they are.
+			const searchPool = pool.filter((c) => {
+				const dist = distances.get(c.id);
+				if (dist !== undefined && dist <= prefs.driveableRadius) return false;
+				if (prefs.skipClosedFlights && c.wcif?.registrationStatus === 'closed') return false;
+				const key = getFlightSearchKey(c, homeAirports, prefs.maxDaysBeforeComp, {
+					...prefs,
+					activeEvents: activeEventsByComp.get(c.id),
+					leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
+				});
+				return needsFlightSearch(flights.get(c.id), key, now);
+			});
 
-			for (const c of searchPool) {
+			for (const c of pool) {
 				lastSearchedSchedule.set(c.id, {
 					activeEventsKey: [...(activeEventsByComp.get(c.id) ?? [])].sort().join(','),
 					leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
@@ -449,19 +466,27 @@
 				dirtyComps.delete(c.id);
 			}
 
+			flightDayProgress.clear();
+			routeEvents = [];
+			// Dragging the distance slider restarts a running search many times a second.
+			const startDelayMs = flightsLoading ? 250 : 0;
+			flightsLoading = searchPool.length > 0;
+			if (!flightsLoading) {
+				frozenCostOrder = null;
+				return;
+			}
+
 			// Snapshot current cost-sort order before loading begins
 			if (sortBy === 'cost') {
 				// eslint-disable-next-line svelte/prefer-svelte-reactivity -- built fully, assigned once, never mutated after
 				const order = new Map<string, number>();
-				const sorted = [...searchPool].sort((a, b) => getTravelCost(a) - getTravelCost(b));
+				const sorted = [...pool].sort((a, b) => getTravelCost(a) - getTravelCost(b));
 				sorted.forEach((c, i) => order.set(c.id, i));
 				frozenCostOrder = order;
 			}
 
-			flightsLoading = true;
-			flightDayProgress.clear();
-			routeEvents = [];
-			const homeAirports = [homeAirport, ...prefs.additionalHomeAirports.map((a) => a.iata)];
+			// eslint-disable-next-line svelte/prefer-svelte-reactivity -- bookkeeping, never rendered
+			const delivered = new Set<string>();
 			fetchFlightsForCompetitions(
 				searchPool,
 				homeAirports,
@@ -469,8 +494,13 @@
 				prefs.driveableRadius,
 				(updated) => {
 					// Discard stale results if a newer search has started
-					if (gen === flightGeneration) {
-						for (const [k, v] of updated) flights.set(k, v);
+					if (gen !== flightGeneration) return;
+					// `updated` holds every result so far. Setting one again would undo return
+					// flights or a refresh loaded in the meantime.
+					for (const [k, v] of updated) {
+						if (delivered.has(k)) continue;
+						delivered.add(k);
+						flights.set(k, v);
 					}
 				},
 				prefs.maxDaysBeforeComp,
@@ -498,7 +528,8 @@
 						activeEvents: activeEventsByComp.get(c.id),
 						leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
 					}),
-					detailsPending: () => wcifRetriesInFlight
+					detailsPending: () => wcifRetriesInFlight,
+					startDelayMs
 				}
 			).then(() => {
 				if (gen === flightGeneration) {
@@ -784,13 +815,15 @@
 	// → flights.set), so these derivations react without extra wiring.
 	const wcifLoaded = $derived(wcifScopedCompetitions.filter((c) => c.wcif !== null).length);
 	const wcifTotal = $derived(wcifScopedCompetitions.length);
-	const nonDriveableCount = $derived(
+	const nonDriveable = $derived(
 		locationFilteredCompetitions.filter((c) => {
 			const dist = distances.get(c.id);
 			return dist === undefined || dist > preferences.current.driveableRadius;
-		}).length
+		})
 	);
-	const flightsResolved = $derived(flights.size);
+	const nonDriveableCount = $derived(nonDriveable.length);
+	// `flights` also keeps fares of competitions a location filter now hides.
+	const flightsResolved = $derived(nonDriveable.filter((c) => flights.has(c.id)).length);
 	const flightModeSubtitle = $derived.by(() => {
 		const p = preferences.current;
 		if (p.maxDaysBeforeComp === 1) {

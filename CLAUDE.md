@@ -33,6 +33,17 @@ Pick a date → see open competitions → see flight costs or driving distance.
 - FlightProvider interface allows swapping scraping implementation without frontend changes
 - Graceful degradation: if scraping fails, show "Check on Google Flights" link
 
+## Running Checks
+
+Checks are cheap once and expensive when several agents repeat them. Keep the total down:
+
+- In a new git worktree, run `bash scripts/setup-worktree.sh` first. Checks fail without `node_modules`, and this copies it from the main checkout in seconds.
+- While editing, run only the affected tests: `npx vitest run src/lib/utils/dates.test.ts`.
+- Before committing, run one full pass: `npm run lint && npm run check && npm test`. Don't repeat a step that passed unless the code has changed since.
+- Run `npm run build` only after changing routes, config or dependencies. CI always builds.
+- With several agents, each worker runs only its affected tests, and one agent runs the full pass on the merged result.
+- Save long output to a file and search that, instead of running the command again.
+
 ## WCA API
 
 - Base: https://www.worldcubeassociation.org/api/v0

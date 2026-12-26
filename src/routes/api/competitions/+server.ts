@@ -32,6 +32,7 @@ function getCachedDetails(comp: WCACompetition): EnrichedWCIF | null {
  * already cached include it; the rest have wcif: null and the client lazy-loads
  * them via /api/wcif/:id. This route never requests a WCIF from WCA itself.
  * Response: { competitions: EnrichedCompetition[], total: number, fetchedAt: string }
+ * fetchedAt is when WCA sent the list, which can be up to an hour ago.
  */
 export const GET: RequestHandler = async ({ url }) => {
 	const start = url.searchParams.get('start');
@@ -54,14 +55,14 @@ export const GET: RequestHandler = async ({ url }) => {
 	}
 
 	try {
-		const raw = await fetchCompetitions({ start, end });
+		const { competitions: raw, fetchedAt } = await fetchCompetitions({ start, end });
 		const competitions: EnrichedCompetition[] = [];
 		for (const comp of raw) {
 			competitions.push({ ...comp, wcif: getCachedDetails(comp) });
 			// Hundreds of these in one go would hold up every other request for 20ms or more.
 			if (competitions.length % 50 === 0) await delay(0);
 		}
-		return json({ competitions, total: competitions.length, fetchedAt: new Date().toISOString() });
+		return json({ competitions, total: competitions.length, fetchedAt });
 	} catch (err) {
 		if (err instanceof WCAApiError) {
 			if (err.status === 429) {

@@ -5,6 +5,7 @@ import { findNearestAirports } from './airport-lookup';
 import { untilAnswered } from './connection.svelte';
 import { addMinutesToLocal, computeEffectiveWindow, getMissedEvents } from './enrich-wcif';
 import { serializeSegmentsParam } from './flight-segments';
+import { findTopOnScreen, type ScreenRank } from './screen-order';
 
 interface FlightApiResponse extends FlightSearchResult {
 	fallbackUrl?: string;
@@ -125,6 +126,8 @@ export interface FlightSearchOptions {
 	detailsPending?: () => boolean;
 	/** Wait for a lost connection to come back instead of failing. */
 	patient?: boolean;
+	/** Current screen order, read at every pick so fares load from the top card down. */
+	getRank?: () => ScreenRank;
 }
 
 /**
@@ -157,6 +160,8 @@ export interface RouteEvent {
 	daysBefore: number;
 	/** Cheapest price found — only present on 'hit'. */
 	price?: number;
+	/** The request got no response at all, e.g. while offline — only present on 'error'. */
+	noAnswer?: boolean;
 }
 
 export type OnRouteEvent = (e: RouteEvent) => void;
@@ -169,6 +174,8 @@ interface RouteContext {
 const MAX_429_RETRIES = 2;
 const DEFAULT_RETRY_AFTER_MS = 2000;
 const MAX_RETRY_AFTER_MS = 5000;
+/** Long enough for a short connection drop to be over. */
+const NO_ANSWER_RETRY_MS = 60_000;
 
 function parseRetryAfterMs(headers?: Headers): number {
 	const raw = headers?.get?.('Retry-After')?.trim();
@@ -212,6 +219,7 @@ type FlightApiFetchOutcome =
 			aborted: boolean;
 			fallbackUrl: string | null;
 			roundTripFallbackUrl?: string | null;
+			noAnswer?: boolean;
 	  };
 
 function buildFlightsApiUrl(params: {
@@ -310,7 +318,7 @@ async function fetchFlightsApi(
 			if (isAbortError(err, signal)) {
 				return { ok: false, aborted: true, fallbackUrl: null };
 			}
-			return { ok: false, aborted: false, fallbackUrl: null };
+			return { ok: false, aborted: false, fallbackUrl: null, noAnswer: true };
 		}
 	}
 	return { ok: false, aborted: false, fallbackUrl: null };
@@ -373,7 +381,8 @@ export async function fetchFlightForAirport(
 	const outcome = await fetchFlightsApi(url, signal, options?.patient);
 	if (!outcome.ok) {
 		if (!outcome.aborted) {
-			emit({ kind: 'error', origin: homeAirport, destination: destIata, daysBefore });
+			const { noAnswer } = outcome;
+			emit({ kind: 'error', origin: homeAirport, destination: destIata, daysBefore, noAnswer });
 		}
 		return { kind: 'error', fallbackUrl: outcome.fallbackUrl };
 	}
@@ -1376,15 +1385,21 @@ export async function fetchFlightsForCompetitions(
 
 	const newFlights = new Map<string, CompFlightData>();
 
+	// Lookups fail within milliseconds while offline, so even a short drop would cost
+	// the top cards their fares. Competitions it hits go back in line once, for later.
+	const retryAt = new Map<string, number>();
+	const isDue = (c: EnrichedCompetition) => (retryAt.get(c.id) ?? 0) <= Date.now();
+
 	const takeNext = async (bucket: EnrichedCompetition[]): Promise<EnrichedCompetition | null> => {
 		while (bucket.length > 0 && !signal?.aborted) {
-			let idx = bucket.findIndex((c) => c.wcif !== null);
+			const rank = options?.getRank?.();
+			let idx = findTopOnScreen(bucket, rank, (c) => c.wcif !== null && isDue(c));
 			if (idx === -1) {
-				if (options?.detailsPending?.()) {
+				if (options?.detailsPending?.() || !bucket.some(isDue)) {
 					await abortableSleep(DETAILS_POLL_MS, signal);
 					continue;
 				}
-				idx = 0;
+				idx = findTopOnScreen(bucket, rank, isDue);
 			}
 			const [comp] = bucket.splice(idx, 1);
 			if (bucket === priority && isClosed(comp)) {
@@ -1403,6 +1418,7 @@ export async function fetchFlightsForCompetitions(
 			let comp: EnrichedCompetition | null;
 			while ((comp = await takeNext(bucket)) !== null) {
 				const { id } = comp;
+				let noAnswer = false;
 				try {
 					const result = await searchFlightsForComp(
 						comp,
@@ -1410,12 +1426,20 @@ export async function fetchFlightsForCompetitions(
 						maxDaysBeforeComp,
 						false,
 						onDayProgress ? (done, total) => onDayProgress(id, done, total) : undefined,
-						onRouteEvent,
+						(e) => {
+							if (e.noAnswer) noAnswer = true;
+							onRouteEvent?.(e);
+						},
 						signal,
 						{ ...options, patient: true }
 					);
 					if (signal?.aborted) return;
-					newFlights.set(id, result);
+					if (noAnswer && !retryAt.has(id)) {
+						retryAt.set(id, Date.now() + NO_ANSWER_RETRY_MS);
+						bucket.push(comp);
+					}
+					// A second try that also got no answer must not wipe out fares from the first.
+					if (result.primary || !newFlights.get(id)?.primary) newFlights.set(id, result);
 					onUpdate(new Map(newFlights));
 				} catch {
 					if (signal?.aborted) return;

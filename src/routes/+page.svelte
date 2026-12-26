@@ -500,7 +500,8 @@
 						activeEvents: activeEventsByComp.get(c.id),
 						leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
 					}),
-					detailsPending: () => wcifRetriesInFlight
+					detailsPending: () => wcifRetriesInFlight,
+					getRank: () => untrack(() => fareRank)
 				}
 			).then(() => {
 				if (gen === flightGeneration) {
@@ -584,6 +585,7 @@
 			{
 				targetIds,
 				signal: controller.signal,
+				getRank: () => untrack(() => detailsRank),
 				onRateLimitChange: (limited) => {
 					if (gen !== retryGeneration) return;
 					wcifRateLimited = limited;
@@ -600,10 +602,9 @@
 		});
 	});
 
-	// Filter + sort
+	// The cards on screen
 	const filteredCompetitions = $derived.by(() => {
-		const prefs = preferences.current;
-		let result: typeof competitions = locationFilteredCompetitions;
+		let result: typeof competitions = sortedCompetitions;
 
 		if (hideClosed) {
 			result = result.filter(
@@ -615,6 +616,14 @@
 					c.wcif.registrationStatus === 'not-open-yet'
 			);
 		}
+
+		return result;
+	});
+
+	// Filter + sort, with closed competitions still in their place
+	const sortedCompetitions = $derived.by(() => {
+		const prefs = preferences.current;
+		let result: typeof competitions = locationFilteredCompetitions;
 
 		if (prefs.hideWaitlist) {
 			result = result.filter((c) => c.wcif?.registrationStatus !== 'waitlist');
@@ -684,6 +693,14 @@
 
 		return result;
 	});
+
+	// Fares load in the order the cards appear. Details do too, but hidden closed competitions
+	// keep their place there: only their details can say that they allow on-the-spot entries.
+	// Read untracked, so that re-sorting or filtering changes what loads next without
+	// restarting a search.
+	const rankOf = (comps: typeof competitions) => new Map(comps.map((c, i) => [c.id, i]));
+	const fareRank = $derived(rankOf(filteredCompetitions));
+	const detailsRank = $derived(rankOf(sortedCompetitions));
 
 	const closedCount = $derived(
 		locationFilteredCompetitions.filter((c) => c.wcif?.registrationStatus === 'closed').length

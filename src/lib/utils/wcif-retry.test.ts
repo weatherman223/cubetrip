@@ -411,6 +411,55 @@ describe('retryUnknownComps', () => {
 		});
 	});
 
+	describe('screen order', () => {
+		const rankOf = (ids: string[]) => new Map(ids.map((id, i) => [id, i]));
+		const requestedIds = () =>
+			vi.mocked(fetch).mock.calls.map((c) => String(c[0]).replace('/api/wcif/', ''));
+
+		it('loads from the top card down, then comps hidden by a filter', async () => {
+			const comps = ['Hidden1', 'C', 'Hidden2', 'A', 'B'].map((id) =>
+				makeEnrichedCompetition({ id, wcif: null })
+			);
+			vi.mocked(fetch).mockImplementation(() => mockFetchOk(makeWCIF()));
+
+			await retryUnknownComps(comps, vi.fn(), { getRank: () => rankOf(['A', 'B', 'C']) });
+
+			expect(requestedIds()).toEqual(['A', 'B', 'C', 'Hidden1', 'Hidden2']);
+			for (const c of comps) expect(c.wcif).not.toBeNull();
+		});
+
+		it('follows a new order for comps not requested yet, without repeating any', async () => {
+			const ids = Array.from({ length: 12 }, (_, i) => `Comp${i}`);
+			const comps = ids.map((id) => makeEnrichedCompetition({ id, wcif: null }));
+			let rank = rankOf(ids);
+			vi.mocked(fetch).mockImplementation(() => mockFetchOk(makeWCIF()));
+
+			const promise = retryUnknownComps(comps, vi.fn(), { getRank: () => rank });
+			rank = rankOf([...ids].reverse()); // the first 6 are already in flight
+			await promise;
+
+			expect(requestedIds()).toEqual([...ids.slice(0, 6), ...ids.slice(6).reverse()]);
+		});
+
+		it('resumes from the top card after a rate-limit pause', async () => {
+			const ids = Array.from({ length: 10 }, (_, i) => `Comp${i}`);
+			const comps = ids.map((id) => makeEnrichedCompetition({ id, wcif: null }));
+			let paused = false;
+			vi.mocked(fetch).mockImplementation(() =>
+				paused ? mockFetchOk(makeWCIF()) : Promise.resolve(limited())
+			);
+
+			const promise = retryUnknownComps(comps, vi.fn(), {
+				getRank: () => rankOf([...ids].reverse()),
+				onRateLimitChange: () => (paused = true)
+			});
+			await vi.runAllTimersAsync();
+			await promise;
+
+			expect(requestedIds().slice(-10)).toEqual([...ids].reverse());
+		});
+	});
+
 	it('halts cleanly when AbortSignal is aborted', async () => {
 		const comps = [
 			makeEnrichedCompetition({ id: 'AbortComp1', wcif: null }),

@@ -56,6 +56,8 @@ export function trackFareSearches(prefs: UserPreferences, getCompOptions: GetCom
 		canReuse(comp: EnrichedCompetition, fares: CompFlightData | undefined): boolean {
 			const made = fares && searches.get(fares);
 			if (!made || (fares.failedAirports?.length ?? 0) > 0) return false;
+			// Chosen without the schedule, which can still arrive during the next search
+			if (made.wcif === null) return false;
 			const wanted = describe(comp, getCompOptions(comp));
 			const age = wanted.at - made.at;
 			return (

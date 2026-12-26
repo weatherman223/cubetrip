@@ -71,6 +71,15 @@ describe('trackFareSearches', () => {
 		}
 	});
 
+	it('searches again while the details are still missing, since they can arrive meanwhile', () => {
+		const unknown = { ...comp, wcif: null };
+		const fares = noFlights();
+		const tracker = trackFareSearches(prefs(), options);
+		tracker.start(unknown);
+		tracker.finish(comp.id, fares);
+		expect(trackFareSearches(prefs(), options).canReuse(unknown, fares)).toBe(false);
+	});
+
 	it('goes by the inputs a search started with, not those at its end', () => {
 		let activeEvents = ['333'];
 		const tracker = trackFareSearches(prefs(), () => ({ activeEvents }));

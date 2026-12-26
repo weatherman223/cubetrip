@@ -77,9 +77,9 @@ describe('untilAnswered', () => {
 		expect(result).toEqual({ value: 'answer', at: 8 });
 	});
 
-	it('reports the loss after a second and clears it when the connection is back', async () => {
+	it('reports the loss after two missed checks and clears it when the connection is back', async () => {
 		track(untilAnswered(request));
-		await vi.advanceTimersByTimeAsync(999);
+		await vi.advanceTimersByTimeAsync(2999);
 		expect(connection.lost).toBe(false);
 		await vi.advanceTimersByTimeAsync(1);
 		expect(connection.lost).toBe(true);

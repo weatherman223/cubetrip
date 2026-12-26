@@ -44,7 +44,8 @@ async function waitForServer(): Promise<boolean> {
 		]);
 		check.abort(); // it may be hanging, and nobody reads the answer
 		if (answered) return true;
-		connection.lost = true;
+		// Slow fares can keep every connection busy past the first check, so that one doesn't count.
+		if (delay > 1000) connection.lost = true;
 		if (navigator.onLine !== false) msLeft -= delay;
 		if (msLeft <= 0) {
 			serverDown = true;

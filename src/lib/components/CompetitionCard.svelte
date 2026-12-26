@@ -133,13 +133,12 @@
 </script>
 
 {#snippet firstPriceLines(flight: FlightResult)}
-	<p class="font-mono text-lg font-bold text-slate-500">
-		{formatMoney(flight.price, currency)}
-		{#if flightLoading}<span class="text-[9px] font-semibold tracking-wider">SO FAR</span>{/if}
-	</p>
+	<p class="font-mono text-[9px] font-semibold tracking-wider text-slate-600">FIRST PRICE</p>
+	<p class="font-mono text-lg font-bold text-slate-500">{formatMoney(flight.price, currency)}</p>
 	<p class="font-mono text-[9px] font-semibold text-slate-500">
 		{flight.origin} → {flight.destination}
 	</p>
+	{#if flightLoading}<p class="text-[9px] text-slate-600">May go up or down</p>{/if}
 {/snippet}
 
 <article

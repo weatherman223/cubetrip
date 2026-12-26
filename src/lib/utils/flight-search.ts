@@ -22,6 +22,15 @@ export function shiftDate(dateStr: string, days: number): string {
 }
 
 /**
+ * Whether a YYYY-MM-DD date is over even in UTC-12, the last time zone to finish it.
+ * The browser, home airport and server can be in different zones, so "yesterday" in
+ * one of them may still be a day someone can fly on.
+ */
+export function isDayOverEverywhere(dateStr: string): boolean {
+	return dateStr < new Date(Date.now() - 12 * 60 * 60 * 1000).toISOString().split('T')[0];
+}
+
+/**
  * Whether a flight lands too late to attend the full competition.
  *
  * Three tiers of precision:
@@ -686,8 +695,18 @@ export async function searchFlightsForComp(
 	// onDayProgress is only meaningful in mode B: mode A early-exits as soon as the
 	// first in-time day is found, so its progress ceiling isn't known up front.
 	const emitProgress = onDayProgress && userMax >= 2;
+	// Every day is over. One lookup still gets the card its Google Flights link.
+	if (isDayOverEverywhere(shiftDate(comp.start_date, -startDay))) {
+		originConfigs.splice(1);
+		originConfigs[0].allNearby.splice(1);
+	}
 	for (let daysBefore = startDay; daysBefore <= maxDay; daysBefore++) {
 		if (signal?.aborted) break;
+		// No flights are left on a day that is over, nor on the days before it.
+		if (daysBefore > startDay && isDayOverEverywhere(shiftDate(comp.start_date, -daysBefore))) {
+			if (emitProgress) onDayProgress(totalProgressDays, totalProgressDays);
+			break;
+		}
 		const thisDayResults: OriginDayResult[] = [];
 		for (const cfg of originConfigs) {
 			if (signal?.aborted) break;
@@ -931,10 +950,12 @@ export async function retryFailedAirportsForComp(
 
 		for (const daysBefore of days) {
 			if (options?.signal?.aborted) return existing;
+			const departDate = shiftDate(comp.start_date, -daysBefore);
+			if (isDayOverEverywhere(departDate)) continue;
 			const res = await fetchFlightForAirport(
 				probe.origin,
 				probe.destination,
-				shiftDate(comp.start_date, -daysBefore),
+				departDate,
 				returnDate,
 				true,
 				daysBefore,

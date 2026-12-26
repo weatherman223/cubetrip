@@ -2666,7 +2666,7 @@ describe('fetchFlightsForCompetitions', () => {
 
 	describe('while WCIF details are still loading', () => {
 		const details = (
-			registrationStatus: 'open' | 'closed',
+			registrationStatus: 'open' | 'closed' | 'on-the-spot',
 			scheduleEndTime: string | null = null
 		) => ({
 			onTheSpotRegistration: false,
@@ -2892,6 +2892,21 @@ describe('fetchFlightsForCompetitions', () => {
 				await vi.advanceTimersByTimeAsync(1000);
 				await promise;
 				expect(started[1]).toEqual({ id: 'Top', hadDetails: true });
+			});
+
+			it('gives a hidden comp that turns out to be on-the-spot its place in the list', async () => {
+				// WCA's list calls it closed, so it has no card until its details arrive.
+				const spot = comp('Spot', null);
+				const ids = Array.from({ length: 10 }, (_, i) => `Comp${i}`);
+				const withSpot = [...ids.slice(0, 6), 'Spot', ...ids.slice(6)];
+				const { started, promise } = run([...ids.map(open), spot], () => true, {
+					skipClosed: true,
+					getRank: () => rankOf(spot.wcif ? withSpot : ids)
+				});
+				spot.wcif = details('on-the-spot'); // the first 5 are already picked
+				await vi.runAllTimersAsync();
+				await promise;
+				expect(started.map((s) => s.id)).toEqual(withSpot);
 			});
 
 			it('uses screen order for comps whose details never arrive', async () => {

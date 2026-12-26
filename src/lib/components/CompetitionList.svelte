@@ -30,6 +30,7 @@
 		driveableRadius = 300,
 		unit = 'miles',
 		flights = new Map(),
+		firstPrices = new Map(),
 		flightsLoading = false,
 		flightDayProgress = new Map(),
 		dataFetchedAt = null,
@@ -59,6 +60,8 @@
 		driveableRadius?: number;
 		unit?: string;
 		flights?: Map<string, ExtendedCompFlightData>;
+		/** Real fares to show until a competition has a result of its own. */
+		firstPrices?: Map<string, FlightResult>;
 		flightsLoading?: boolean;
 		flightDayProgress?: Map<string, { daysCompleted: number; totalDays: number }>;
 		dataFetchedAt?: string | null;
@@ -128,6 +131,7 @@
 				{isDriveable}
 				{unit}
 				cheapestFlight={flight}
+				firstPrice={flightData?.primary ? null : (firstPrices.get(competition.id) ?? null)}
 				flightFetchedAt={primaryFlight?.fetchedAt ?? null}
 				flightDaysBefore={primaryFlight?.daysBefore ?? null}
 				{cheaperAltFlight}

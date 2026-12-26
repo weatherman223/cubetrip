@@ -54,8 +54,8 @@ FlightData.add(new Field('date', 2, 'string'));
 FlightData.add(new Field('selected', 4, 'SelectedFlight', 'repeated'));
 FlightData.add(new Field('maxStops', 5, 'int32', 'optional'));
 FlightData.add(new Field('airlines', 6, 'string', 'repeated'));
-FlightData.add(new Field('fromAirport', 13, 'Airport'));
-FlightData.add(new Field('toAirport', 14, 'Airport'));
+FlightData.add(new Field('fromAirport', 13, 'Airport', 'repeated'));
+FlightData.add(new Field('toAirport', 14, 'Airport', 'repeated'));
 root.add(FlightData);
 
 // Info message (top-level)
@@ -68,8 +68,8 @@ root.add(Info);
 
 /**
  * Encode a flight search into a Base64 string for the Google Flights tfs URL parameter.
- * @param origin — Origin IATA code (e.g., "DEN")
- * @param destination — Destination IATA code (e.g., "LAX")
+ * @param origin — Origin IATA code (e.g., "DEN"), or several separated by commas
+ * @param destination — Destination IATA code (e.g., "LAX"), or several separated by commas
  * @param departDate — Departure date YYYY-MM-DD
  * @param returnDate — Return date YYYY-MM-DD (omit for one-way)
  * @param options — Optional filters (e.g., maxStops applied to each leg)
@@ -88,8 +88,8 @@ export function encodeFlightSearch(
 	const maxStops = options?.maxStops;
 	const buildLeg = (from: string, to: string, date: string, selected?: FlightSegmentRef[]) => ({
 		date,
-		fromAirport: { airport: from },
-		toAirport: { airport: to },
+		fromAirport: from.split(',').map((airport) => ({ airport })),
+		toAirport: to.split(',').map((airport) => ({ airport })),
 		...(selected && selected.length > 0 ? { selected } : maxStops !== undefined ? { maxStops } : {})
 	});
 

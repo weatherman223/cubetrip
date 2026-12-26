@@ -100,7 +100,9 @@
 		return str.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
 	}
 
-	const statusConfig = $derived(getStatusTailwind(getRegistrationStatus(competition), isCancelled));
+	const statusConfig = $derived(
+		getStatusTailwind(getRegistrationStatus(competition), isCancelled, competition.wcif?.staleFrom)
+	);
 
 	const competitorLimit = $derived(
 		competition.wcif?.competitorLimit ?? competition.competitor_limit
@@ -258,7 +260,9 @@
 						{/if}
 					</p>
 					{#if dataFetchedAt}
-						<p class="text-[8px] text-slate-400">Updated {timeAgo(dataFetchedAt)}</p>
+						<p class="text-[8px] text-slate-400">
+							Updated {timeAgo(competition.wcif?.staleFrom ?? dataFetchedAt)}
+						</p>
 					{/if}
 				</div>
 				<div>

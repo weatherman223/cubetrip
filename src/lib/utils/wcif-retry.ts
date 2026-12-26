@@ -4,6 +4,9 @@ import { enrichWCIF } from './enrich-wcif';
 import { findTopOnScreen, type ScreenRank } from './screen-order';
 
 const MAX_CONCURRENT_WCIF = 6;
+// The server sends WCA this many at once. More would only wait there, holding the
+// browser's connections while fares are loading.
+const MAX_CONCURRENT_RECHECKS = 4;
 const MAX_RETRIES = 3;
 const MAX_RATE_LIMIT_ROUNDS = 4;
 
@@ -16,6 +19,11 @@ export interface WcifRetryOptions {
 	onRateLimitChange?: (limited: boolean) => void;
 	/** Current screen order, read at every pick so details load from the top card down. */
 	getRank?: () => ScreenRank;
+	/**
+	 * 'accept' also takes expired details, marked `staleFrom`. 'recheck' replaces those
+	 * with fresh ones, and does nothing else. If that fails, the old details stay.
+	 */
+	expired?: 'accept' | 'recheck';
 }
 
 function abortableDelay(ms: number, signal?: AbortSignal): Promise<boolean> {
@@ -55,9 +63,10 @@ export async function retryUnknownComps(
 	onUpdate: (comps: EnrichedCompetition[]) => void,
 	options?: WcifRetryOptions
 ): Promise<void> {
-	const { targetIds, signal, onRateLimitChange, getRank } = options ?? {};
+	const { targetIds, signal, onRateLimitChange, getRank, expired } = options ?? {};
+	const recheck = expired === 'recheck';
 	const unknown = competitions.filter(
-		(c) => c.wcif === null && (!targetIds || targetIds.has(c.id))
+		(c) => (recheck ? c.wcif?.staleFrom : c.wcif === null) && (!targetIds || targetIds.has(c.id))
 	);
 	if (unknown.length === 0 || signal?.aborted) return;
 
@@ -82,15 +91,20 @@ export async function retryUnknownComps(
 			let sawRateLimit = false;
 			let stopAttempt = false;
 			let rateLimitWaitMs = 0;
-			const workerCount = Math.min(MAX_CONCURRENT_WCIF, remaining.length);
+			const maxConcurrent = recheck ? MAX_CONCURRENT_RECHECKS : MAX_CONCURRENT_WCIF;
+			const workerCount = Math.min(maxConcurrent, remaining.length);
 
 			const workers = Array.from({ length: workerCount }, async () => {
 				while (remaining.length > 0 && !stopAttempt && !signal?.aborted) {
 					const [comp] = remaining.splice(findTopOnScreen(remaining, getRank?.()), 1);
 					try {
+						const query = expired === 'accept' ? '?stale=1' : '';
 						const res = await untilAnswered(
 							() =>
-								fetch(`/api/wcif/${encodeURIComponent(comp.id)}`, signal ? { signal } : undefined),
+								fetch(
+									`/api/wcif/${encodeURIComponent(comp.id)}${query}`,
+									signal ? { signal } : undefined
+								),
 							signal
 						);
 						if (!res.ok) {
@@ -105,9 +119,13 @@ export async function retryUnknownComps(
 							stillFailing.push(comp);
 							continue;
 						}
-						const { wcif } = (await res.json()) as { wcif: WCIFPublicData };
+						const { wcif, staleFrom } = (await res.json()) as {
+							wcif: WCIFPublicData;
+							staleFrom?: string;
+						};
 						if (signal?.aborted) break;
 						comp.wcif = enrichWCIF(comp.cancelled_at, wcif);
+						if (staleFrom) comp.wcif.staleFrom = staleFrom;
 						pendingFlush = true;
 						resolvedInAttempt++;
 						if (resolvedInAttempt % MAX_CONCURRENT_WCIF === 0 && pendingFlush) {

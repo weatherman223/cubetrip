@@ -156,10 +156,11 @@ export interface FlightSearchOptions {
 		leaveEarlyLocal?: string | null;
 	};
 	/**
-	 * True while WCIF details are still loading. Competitions without details then
-	 * wait their turn instead of being searched without a schedule or status.
+	 * True while this competition's WCIF details are still loading, or being checked
+	 * again. Until then it waits its turn if it has no details, or old ones that say
+	 * closed: it may have reopened.
 	 */
-	detailsPending?: () => boolean;
+	detailsPending?: (comp: EnrichedCompetition) => boolean;
 	/** Wait for a lost connection to come back instead of failing. */
 	patient?: boolean;
 	/** Current screen order, read at every pick so fares load from the top card down. */
@@ -1691,6 +1692,8 @@ export async function fetchFlightsForCompetitions(
 		if (fare && !newFlights.get(comp.id)?.primary) options?.onFirstPrice?.(comp.id, fare);
 	};
 
+	const isReady = (c: EnrichedCompetition) => c.wcif !== null && !(c.wcif.staleFrom && isClosed(c));
+
 	const takeNext = async (bucket: EnrichedCompetition[]): Promise<EnrichedCompetition | null> => {
 		while (bucket.length > 0 && !signal?.aborted) {
 			const first = takeForFirstPrice();
@@ -1713,13 +1716,13 @@ export async function fetchFlightsForCompetitions(
 				bucket.push(c);
 			}
 			const rank = options?.getRank?.();
-			let idx = findTopOnScreen(bucket, rank, (c) => c.wcif !== null && isDue(c));
+			let idx = findTopOnScreen(bucket, rank, (c) => isReady(c) && isDue(c));
 			if (idx === -1) {
-				if (options?.detailsPending?.() || !bucket.some(isDue)) {
-					await abortableSleep(DETAILS_POLL_MS, signal);
-					continue;
-				}
-				idx = findTopOnScreen(bucket, rank, isDue);
+				idx = findTopOnScreen(bucket, rank, (c) => !options?.detailsPending?.(c) && isDue(c));
+			}
+			if (idx === -1) {
+				await abortableSleep(DETAILS_POLL_MS, signal);
+				continue;
 			}
 			const [comp] = bucket.splice(idx, 1);
 			if (bucket === priority && isClosed(comp)) {

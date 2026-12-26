@@ -1,2 +1,2 @@
 export { getCache, getCacheEntry, setCache, deleteCache, dbMode } from './db';
-export { TTL } from './constants';
+export { TTL, MAX_STALE } from './constants';

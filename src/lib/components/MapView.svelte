@@ -289,7 +289,8 @@
 		const travelInfo = getTravelLabel(comp);
 		const { label: statusLabel, deep: badgeColor } = getStatusHex(
 			getRegistrationStatus(comp),
-			comp.cancelled_at !== null
+			comp.cancelled_at !== null,
+			comp.wcif?.staleFrom
 		);
 		const safeUrl = safeHttpsUrl(comp.url);
 		const actionButtons = buildActionButtonsHtml(comp, false);
@@ -319,7 +320,8 @@
 				const travelInfo = getTravelLabel(comp);
 				const { label: statusLabel, deep: badgeColor } = getStatusHex(
 					getRegistrationStatus(comp),
-					comp.cancelled_at !== null
+					comp.cancelled_at !== null,
+					comp.wcif?.staleFrom
 				);
 				const safeUrl = safeHttpsUrl(comp.url);
 				const actionButtons = buildActionButtonsHtml(comp, true);

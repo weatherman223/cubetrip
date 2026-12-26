@@ -500,8 +500,10 @@
 						activeEvents: activeEventsByComp.get(c.id),
 						leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
 					}),
-					// This search starts just before the effect that loads the details.
-					detailsPending: () => wcifRetriesInFlight || retryKey !== wcifKey,
+					// This search starts just before the effect that loads the details, and the
+					// controller stays until expired details have been checked too.
+					detailsPending: (c) =>
+						retryKey !== wcifKey || (c.wcif ? wcifAbortController !== null : wcifRetriesInFlight),
 					getRank: () => untrack(() => fareRank),
 					onFirstPrice: (compId, fare) => {
 						if (gen === flightGeneration) firstPrices.set(compId, fare.flight);
@@ -571,7 +573,9 @@
 
 		wcifAbortController?.abort();
 		wcifAbortController = null;
-		const targetIds = new Set(scoped.filter((c) => c.wcif === null).map((c) => c.id));
+		const targetIds = new Set(
+			scoped.filter((c) => c.wcif === null || c.wcif.staleFrom).map((c) => c.id)
+		);
 		if (targetIds.size === 0) {
 			wcifRetriesInFlight = false;
 			wcifRateLimited = false;
@@ -581,28 +585,40 @@
 		const controller = new AbortController();
 		wcifAbortController = controller;
 		const gen = ++retryGeneration;
-		wcifRetriesInFlight = true;
+		// Expired details are already on screen, so checking them holds nothing up.
+		wcifRetriesInFlight = scoped.some((c) => c.wcif === null);
 		wcifRateLimited = false;
-		retryUnknownComps(
-			competitions,
-			(updated) => {
-				if (gen === retryGeneration) competitions = updated;
-			},
-			{
-				targetIds,
-				signal: controller.signal,
-				getRank: () => untrack(() => detailsRank),
-				onRateLimitChange: (limited) => {
-					if (gen === retryGeneration) wcifRateLimited = limited;
+		const { signal } = controller;
+		const getRank = () => untrack(() => detailsRank);
+		const showUpdated = (updated: EnrichedCompetition[]) => {
+			if (gen === retryGeneration) competitions = updated;
+		};
+		retryUnknownComps(competitions, showUpdated, {
+			targetIds,
+			signal,
+			getRank,
+			expired: 'accept',
+			onRateLimitChange: (limited) => {
+				if (gen === retryGeneration) wcifRateLimited = limited;
+			}
+		})
+			.finally(() => {
+				if (gen === retryGeneration) {
+					wcifRetriesInFlight = false;
+					wcifRateLimited = false;
 				}
-			}
-		).finally(() => {
-			if (gen === retryGeneration) {
-				wcifRetriesInFlight = false;
-				wcifRateLimited = false;
+			})
+			.then(() =>
+				retryUnknownComps(competitions, showUpdated, {
+					targetIds,
+					signal,
+					getRank,
+					expired: 'recheck'
+				})
+			)
+			.finally(() => {
 				if (wcifAbortController === controller) wcifAbortController = null;
-			}
-		});
+			});
 	});
 
 	// The cards on screen

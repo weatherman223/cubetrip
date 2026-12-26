@@ -161,6 +161,32 @@ function withoutPeople({ delegates, organizers, ...competition }: RawCompetition
 	return competition;
 }
 
+export interface CompetitionList {
+	competitions: WCACompetition[];
+	/** When WCA sent the list (ISO time). */
+	fetchedAt: string;
+	/** False if paging stopped early, so competitions are missing. */
+	complete: boolean;
+}
+
+// Dates of the lists saved in the last hour, oldest first, so a narrower search can find
+// a wider one. In memory only: after a restart, narrower searches just ask WCA again.
+let savedLists: Array<{ key: string; start: string; end: string; savedAt: number }> = [];
+
+/** Answer a search from a saved list with wider dates. */
+function reuseWiderList(start: string, end: string): CompetitionList | null {
+	const wider = savedLists.findLast((list) => list.start <= start && list.end >= end);
+	const saved = wider && getCache<CompetitionList>(wider.key);
+	if (!saved?.complete) return null;
+
+	// WCA's own rule: only competitions that both start and end within the dates. See `self.search`:
+	// https://github.com/thewca/worldcubeassociation.org/blob/main/app/models/competition.rb
+	const competitions = saved.competitions.filter(
+		(comp) => comp.start_date >= start && comp.end_date <= end
+	);
+	return { ...saved, competitions };
+}
+
 /**
  * Fetch all competitions within a date range, following Link header pagination.
  * @param params.start — Start date in YYYY-MM-DD format
@@ -169,21 +195,25 @@ function withoutPeople({ delegates, organizers, ...competition }: RawCompetition
 export async function fetchCompetitions(params: {
 	start: string;
 	end: string;
-}): Promise<WCACompetition[]> {
-	const cacheKey = `comps:${params.start}:${params.end}`;
-	const cached = getCache<WCACompetition[]>(cacheKey);
+}): Promise<CompetitionList> {
+	const { start, end } = params;
+	// Not `comps:`, where older versions saved bare arrays without a fetch time.
+	const cacheKey = `complist:${start}:${end}`;
+	const cached = getCache<CompetitionList>(cacheKey) ?? reuseWiderList(start, end);
 	if (cached) return cached;
 
 	return withCoalesce(cacheKey, async () => {
 		const MAX_PAGES = 20;
 		const all: WCACompetition[] = [];
 		let nextUrl: string | undefined =
-			`${WCA_API_BASE}/competitions?start=${params.start}&end=${params.end}&per_page=${WCA_LIST_PAGE_SIZE}`;
+			`${WCA_API_BASE}/competitions?start=${start}&end=${end}&per_page=${WCA_LIST_PAGE_SIZE}`;
 		let page = 0;
+		let complete = true;
 
 		while (nextUrl) {
 			if (++page > MAX_PAGES) {
 				logger.warn({ maxPages: MAX_PAGES }, 'WCA pagination cap reached, truncating');
+				complete = false;
 				break;
 			}
 			const result: { data: RawCompetition[]; links: Record<string, string> } = await wcaFetch<
@@ -193,13 +223,18 @@ export async function fetchCompetitions(params: {
 			const next = result.links.next;
 			if (next && !next.startsWith(WCA_API_BASE)) {
 				logger.warn({ url: next }, 'ignoring unexpected pagination URL');
+				complete = false;
 				break;
 			}
 			nextUrl = next;
 		}
 
-		setCache(cacheKey, all, TTL.COMPETITIONS);
-		return all;
+		const savedAt = Date.now();
+		const list = { competitions: all, fetchedAt: new Date(savedAt).toISOString(), complete };
+		setCache(cacheKey, list, TTL.COMPETITIONS);
+		savedLists = savedLists.filter((saved) => savedAt - saved.savedAt <= TTL.COMPETITIONS);
+		savedLists.push({ key: cacheKey, start, end, savedAt });
+		return list;
 	});
 }
 

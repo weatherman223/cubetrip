@@ -92,7 +92,10 @@ describe('wcaFetch via fetchCompetitions', () => {
 		const comps = [makeCompetition()];
 		vi.mocked(fetch).mockReturnValue(mockFetchResponse(comps));
 
-		const result = await fetchCompetitions({ start: '2025-08-01', end: '2025-08-31' });
+		const { competitions: result } = await fetchCompetitions({
+			start: '2025-08-01',
+			end: '2025-08-31'
+		});
 		expect(result).toEqual(comps);
 		expect(fetch).toHaveBeenCalledTimes(1);
 	});
@@ -107,7 +110,7 @@ describe('wcaFetch via fetchCompetitions', () => {
 
 		const promise = fetchCompetitions({ start: '2025-08-01', end: '2025-08-31' });
 		await vi.runAllTimersAsync();
-		const result = await promise;
+		const { competitions: result } = await promise;
 
 		expect(result).toEqual(comps);
 		expect(fetch).toHaveBeenCalledTimes(2);
@@ -146,7 +149,7 @@ describe('wcaFetch via fetchCompetitions', () => {
 
 		const promise = fetchCompetitions({ start: '2025-08-01', end: '2025-08-31' });
 		await vi.runAllTimersAsync();
-		const result = await promise;
+		const { competitions: result } = await promise;
 
 		expect(result).toEqual(comps);
 		expect(fetch).toHaveBeenCalledTimes(2);
@@ -210,7 +213,10 @@ describe('fetchCompetitions', () => {
 			)
 			.mockReturnValueOnce(mockFetchResponse(page3));
 
-		const result = await fetchCompetitions({ start: '2025-08-01', end: '2025-08-31' });
+		const { competitions: result } = await fetchCompetitions({
+			start: '2025-08-01',
+			end: '2025-08-31'
+		});
 		expect(result).toHaveLength(3);
 		expect(result.map((c) => c.id)).toEqual(['Comp1', 'Comp2', 'Comp3']);
 		expect(fetch).toHaveBeenCalledTimes(3);
@@ -223,9 +229,16 @@ describe('fetchCompetitions', () => {
 			mockFetchResponse([{ ...comp, delegates: people, organizers: people }])
 		);
 
-		const result = await fetchCompetitions({ start: '2025-08-01', end: '2025-08-31' });
+		const { competitions: result } = await fetchCompetitions({
+			start: '2025-08-01',
+			end: '2025-08-31'
+		});
 		expect(result).toEqual([comp]);
-		expect(setCache).toHaveBeenCalledWith('comps:2025-08-01:2025-08-31', [comp], 3600000);
+		expect(setCache).toHaveBeenCalledWith(
+			'complist:2025-08-01:2025-08-31',
+			{ competitions: [comp], fetchedAt: expect.any(String), complete: true },
+			3600000
+		);
 	});
 
 	it('stops at MAX_PAGES=20', async () => {
@@ -236,7 +249,10 @@ describe('fetchCompetitions', () => {
 			});
 		});
 
-		const result = await fetchCompetitions({ start: '2025-08-01', end: '2025-08-31' });
+		const { competitions: result } = await fetchCompetitions({
+			start: '2025-08-01',
+			end: '2025-08-31'
+		});
 		// MAX_PAGES is 20, so we get 20 pages of 1 competition each
 		expect(result).toHaveLength(20);
 		expect(fetch).toHaveBeenCalledTimes(20);
@@ -251,7 +267,10 @@ describe('fetchCompetitions', () => {
 			})
 		);
 
-		const result = await fetchCompetitions({ start: '2025-08-01', end: '2025-08-31' });
+		const { competitions: result } = await fetchCompetitions({
+			start: '2025-08-01',
+			end: '2025-08-31'
+		});
 		// Should stop after page 1 because the next URL is not WCA
 		expect(result).toEqual(page1);
 		expect(fetch).toHaveBeenCalledTimes(1);
@@ -267,12 +286,143 @@ describe('fetchCompetitions', () => {
 	});
 
 	it('returns cached result on second call', async () => {
-		const cached = [makeCompetition({ id: 'CachedComp' })];
+		const cached = {
+			competitions: [makeCompetition({ id: 'CachedComp' })],
+			fetchedAt: '2025-07-01T00:00:00.000Z',
+			complete: true
+		};
 		vi.mocked(getCache).mockReturnValueOnce(cached);
 
 		const result = await fetchCompetitions({ start: '2025-08-01', end: '2025-08-31' });
 		expect(result).toEqual(cached);
 		expect(fetch).not.toHaveBeenCalled();
+	});
+});
+
+// ────────────────────────────────────────────────────────────────
+// fetchCompetitions — reusing a saved list with wider dates
+// ────────────────────────────────────────────────────────────────
+describe('fetchCompetitions reusing a wider list', () => {
+	const HOUR = 3600000;
+	let now = Date.parse('2027-01-01T12:00:00Z');
+	const MONTH = { start: '2027-01-01', end: '2027-01-31' };
+	const WEEKEND = { start: '2027-01-08', end: '2027-01-10' };
+	const comp = (id: string, start_date: string, end_date = start_date) =>
+		makeCompetition({ id, start_date, end_date });
+	const month = [
+		comp('Later', '2027-01-20'),
+		comp('Sunday', '2027-01-10'),
+		comp('SaturdayB', '2027-01-09', '2027-01-10'),
+		comp('SaturdayA', '2027-01-09'),
+		comp('Friday', '2027-01-08', '2027-01-10'),
+		comp('StartedThursday', '2027-01-07', '2027-01-08'),
+		comp('Earlier', '2027-01-02')
+	];
+	const inWeekend = ['Sunday', 'SaturdayB', 'SaturdayA', 'Friday'];
+	const ids = (list: { competitions: Array<{ id: string }> }) => list.competitions.map((c) => c.id);
+	/** The date ranges WCA was asked for, in order. */
+	const asked = () =>
+		vi.mocked(fetch).mock.calls.map(([url]) => {
+			const params = new URL(String(url)).searchParams;
+			return `${params.get('start')}..${params.get('end')}`;
+		});
+
+	beforeEach(() => {
+		// Far enough apart that no test can reuse a list from the one before.
+		now += 3 * HOUR;
+		vi.useFakeTimers({ now });
+		const rows = new Map<string, { json: string; expiresAt: number }>();
+		vi.mocked(setCache).mockImplementation((key, value, ttlMs) => {
+			rows.set(key, { json: JSON.stringify(value), expiresAt: Date.now() + ttlMs });
+		});
+		vi.mocked(getCache).mockImplementation((key) => {
+			const row = rows.get(key);
+			return row && Date.now() <= row.expiresAt ? JSON.parse(row.json) : null;
+		});
+		vi.mocked(fetch).mockImplementation(() => mockFetchResponse(month));
+	});
+
+	afterEach(() => {
+		vi.mocked(setCache).mockReset();
+		vi.mocked(getCache).mockReset();
+	});
+
+	it('answers a narrower search without asking WCA, in the same order', async () => {
+		await fetchCompetitions(MONTH);
+		const list = await fetchCompetitions(WEEKEND);
+
+		expect(ids(list)).toEqual(inWeekend);
+		expect(list.competitions[0]).toEqual(month[1]);
+		expect(asked()).toEqual(['2027-01-01..2027-01-31']);
+	});
+
+	it('leaves out competitions that run past the end date, as WCA does', async () => {
+		await fetchCompetitions(MONTH);
+		const list = await fetchCompetitions({ start: '2027-01-08', end: '2027-01-09' });
+
+		expect(ids(list)).toEqual(['SaturdayA']);
+		expect(asked()).toEqual(['2027-01-01..2027-01-31']);
+	});
+
+	it('keeps the age of the wider list, and stops using it after its hour', async () => {
+		await fetchCompetitions(MONTH);
+		vi.setSystemTime(now + HOUR);
+		const list = await fetchCompetitions(WEEKEND);
+
+		expect(list.fetchedAt).toBe(new Date(now).toISOString());
+		expect(setCache).toHaveBeenCalledTimes(1);
+
+		vi.setSystemTime(now + HOUR + 1);
+		const fresh = await fetchCompetitions(WEEKEND);
+		expect(fresh.fetchedAt).toBe(new Date(now + HOUR + 1).toISOString());
+		expect(asked()).toEqual(['2027-01-01..2027-01-31', '2027-01-08..2027-01-10']);
+	});
+
+	it('uses the newest of several wider lists', async () => {
+		await fetchCompetitions(MONTH);
+		vi.setSystemTime(now + 1000);
+		await fetchCompetitions({ start: '2026-12-31', end: '2027-01-15' });
+
+		const list = await fetchCompetitions(WEEKEND);
+		expect(list.fetchedAt).toBe(new Date(now + 1000).toISOString());
+		expect(fetch).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([
+		['the page limit', `${WCA_API_BASE}/competitions?page=999`],
+		['an unexpected page link', 'https://evil.com/api?page=2']
+	])('never reuses a list cut off by %s', async (_reason, next) => {
+		vi.mocked(fetch).mockImplementation(() =>
+			mockFetchResponse(month, 200, { Link: `<${next}>; rel="next"` })
+		);
+		await fetchCompetitions(MONTH);
+		vi.mocked(fetch).mockClear();
+
+		// The same dates still use it, as before.
+		await fetchCompetitions(MONTH);
+		expect(fetch).not.toHaveBeenCalled();
+		await fetchCompetitions(WEEKEND);
+		expect(asked()[0]).toBe('2027-01-08..2027-01-10');
+	});
+
+	it.each([
+		['one day later', '2027-01-02', '2027-02-01'],
+		['one day earlier', '2026-12-31', '2027-01-30'],
+		['wider', '2026-12-31', '2027-02-01']
+	])('asks WCA for dates the saved list does not cover: %s', async (_name, start, end) => {
+		await fetchCompetitions(MONTH);
+		await fetchCompetitions({ start, end });
+
+		expect(asked()).toEqual(['2027-01-01..2027-01-31', `${start}..${end}`]);
+	});
+
+	it.each([
+		['wide first', MONTH, WEEKEND],
+		['narrow first', WEEKEND, MONTH]
+	])('two searches at the same moment each ask WCA: %s', async (_name, first, second) => {
+		await Promise.all([fetchCompetitions(first), fetchCompetitions(second)]);
+
+		expect(asked()).toEqual([first, second].map(({ start, end }) => `${start}..${end}`));
 	});
 });
 

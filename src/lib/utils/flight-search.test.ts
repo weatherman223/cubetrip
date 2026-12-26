@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { CompFlightData } from '$lib/types';
-import { makeEnrichedCompetition, makeFlightResult } from '$lib/test-utils/fixtures';
+import { makeEnrichedCompetition, makeFlightResult, makeWCIF } from '$lib/test-utils/fixtures';
+import { enrichWCIF } from './enrich-wcif';
 
 vi.mock('./airport-lookup', () => ({
 	findNearestAirports: vi.fn(() => [
@@ -2491,6 +2492,36 @@ describe('fetchFlightsForCompetitions', () => {
 
 		expect(result.has('OpenComp')).toBe(true);
 		expect(result.has('ClosedComp')).toBe(false);
+	});
+
+	it('skipClosed goes by a newer answer from WCA, but only once details have loaded', async () => {
+		const flight = makeFlightResult({ origin: 'DEN', destination: 'LAX', price: 199 });
+		global.fetch = vi.fn().mockResolvedValue(makeFetchResponse([flight]));
+
+		const comp = (id: string, hasDetails: boolean) => ({
+			...makeEnrichedCompetition({
+				id,
+				latitude_degrees: 34,
+				longitude_degrees: -118,
+				wcif: hasDetails ? { ...enrichWCIF(null, makeWCIF()), registrationStatus: 'open' } : null
+			}),
+			registrationAnswer: { status: 'closed' as const, fetchedAt: Date.now() }
+		});
+		// Without details, it might still take on-the-spot entries
+		const comps = [comp('Closed', true), comp('Unsure', false)];
+
+		const result = await fetchFlightsForCompetitions(
+			comps,
+			['DEN'],
+			new Map(comps.map((c) => [c.id, 2000])),
+			500,
+			vi.fn(),
+			1,
+			undefined,
+			true
+		);
+
+		expect([...result.keys()]).toEqual(['Unsure']);
 	});
 
 	it('status-unknown comps (wcif=null) are NOT treated as closed', async () => {

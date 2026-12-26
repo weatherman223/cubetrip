@@ -1,6 +1,8 @@
 export const TTL = {
 	COMPETITIONS: 60 * 60 * 1000,
 	WCIF: 2 * 60 * 60 * 1000,
+	// As long as WCA itself keeps them, so a competition that fills up shows soon.
+	REGISTRATION_STATUS: 5 * 60 * 1000,
 	FLIGHTS: 12 * 60 * 60 * 1000,
 	// Empty-result cache window. Kept short enough that transient empty/null
 	// scrapes or intermittent LCC schedules recover within a couple of hours.

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { EnrichedCompetition } from '$lib/server/wca/types';
+	import type { EnrichedCompetition, RegistrationAnswer } from '$lib/server/wca/types';
 	import type { FlightResult } from '$lib/server/flights/types';
 	import type { CompFlightData, FailedAirportProbe } from '$lib/types';
 	import { retryUnknownComps } from '$lib/utils/wcif-retry';
@@ -15,7 +15,7 @@
 	} from '$lib/utils/flight-search';
 	import { findNearestAirports } from '$lib/utils/airport-lookup';
 	import { formatMoney } from '$lib/utils/currency';
-	import { enrichWCIF } from '$lib/utils/enrich-wcif';
+	import { enrichWCIF, getRegistrationStatus } from '$lib/utils/enrich-wcif';
 	import DateRangePicker from '$lib/components/DateRangePicker.svelte';
 	import CompetitionList from '$lib/components/CompetitionList.svelte';
 	import CompetitionDrawer from '$lib/components/CompetitionDrawer.svelte';
@@ -604,18 +604,11 @@
 		let result: typeof competitions = locationFilteredCompetitions;
 
 		if (hideClosed) {
-			result = result.filter(
-				(c) =>
-					c.wcif === null ||
-					c.wcif.registrationStatus === 'open' ||
-					c.wcif.registrationStatus === 'waitlist' ||
-					c.wcif.registrationStatus === 'on-the-spot' ||
-					c.wcif.registrationStatus === 'not-open-yet'
-			);
+			result = result.filter((c) => getRegistrationStatus(c) !== 'closed');
 		}
 
 		if (prefs.hideWaitlist) {
-			result = result.filter((c) => c.wcif?.registrationStatus !== 'waitlist');
+			result = result.filter((c) => getRegistrationStatus(c) !== 'waitlist');
 		}
 
 		if (selectedEvents.size > 0) {
@@ -684,10 +677,10 @@
 	});
 
 	const closedCount = $derived(
-		locationFilteredCompetitions.filter((c) => c.wcif?.registrationStatus === 'closed').length
+		locationFilteredCompetitions.filter((c) => getRegistrationStatus(c) === 'closed').length
 	);
 	const waitlistCount = $derived(
-		locationFilteredCompetitions.filter((c) => c.wcif?.registrationStatus === 'waitlist').length
+		locationFilteredCompetitions.filter((c) => getRegistrationStatus(c) === 'waitlist').length
 	);
 
 	// Filter-aware empty-state copy: when the search DID find competitions but
@@ -812,6 +805,16 @@
 			: `Flight fares about ${quartile * 25}% loaded`;
 	});
 
+	/** If this fails, cards go by the list's dates until their details load. */
+	async function fetchStatuses(range: string): Promise<Record<string, RegistrationAnswer>> {
+		try {
+			const res = await fetch(`/api/competitions/status?${range}`);
+			return res.ok ? (await res.json()).statuses : {};
+		} catch {
+			return {};
+		}
+	}
+
 	async function searchCompetitions(start: string, end: string) {
 		// Client-side date range validation (server also enforces 90 days)
 		const diffDays =
@@ -857,7 +860,11 @@
 		wcifRetriesInFlight = false;
 		flightsReleased = false;
 		try {
-			const res = await fetch(`/api/competitions?start=${start}&end=${end}`);
+			const range = `start=${start}&end=${end}`;
+			const list = fetch(`/api/competitions?${range}`);
+			// Sent along with the list, and never holds it up.
+			const statuses = fetchStatuses(range);
+			const res = await list;
 			if (!res.ok) {
 				let msg = `Request failed (${res.status})`;
 				try {
@@ -870,7 +877,11 @@
 			}
 			const body = await res.json();
 			competitions = body.competitions;
-			searchGeneration++;
+			const generation = ++searchGeneration;
+			void statuses.then((answers) => {
+				if (generation !== searchGeneration) return;
+				for (const comp of competitions) comp.registrationAnswer = answers[comp.id];
+			});
 			dataFetchedAt = body.fetchedAt ?? new Date().toISOString();
 			startDate = start;
 			endDate = end;

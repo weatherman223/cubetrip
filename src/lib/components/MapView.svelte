@@ -6,6 +6,7 @@
 	import type { EnrichedCompetition } from '$lib/server/wca/types';
 	import type { Airport, CompFlightData } from '$lib/types';
 	import { formatMoney } from '$lib/utils/currency';
+	import { getRegistrationStatus } from '$lib/utils/enrich-wcif';
 	import { getStatusHex } from '$lib/utils/status-display';
 	import { browser } from '$app/environment';
 
@@ -287,7 +288,7 @@
 	function buildSinglePopupHtml(comp: EnrichedCompetition): string {
 		const travelInfo = getTravelLabel(comp);
 		const { label: statusLabel, deep: badgeColor } = getStatusHex(
-			comp.wcif?.registrationStatus,
+			getRegistrationStatus(comp),
 			comp.cancelled_at !== null
 		);
 		const safeUrl = safeHttpsUrl(comp.url);
@@ -317,7 +318,7 @@
 			.map(({ properties: { comp } }) => {
 				const travelInfo = getTravelLabel(comp);
 				const { label: statusLabel, deep: badgeColor } = getStatusHex(
-					comp.wcif?.registrationStatus,
+					getRegistrationStatus(comp),
 					comp.cancelled_at !== null
 				);
 				const safeUrl = safeHttpsUrl(comp.url);
@@ -544,7 +545,7 @@
 			const dist = distances.get(comp.id) ?? null;
 			const isDriveable = dist !== null && dist <= driveableRadius;
 			const hasFlight = !!flights.get(comp.id)?.primary;
-			const regStatus = comp.wcif?.registrationStatus;
+			const regStatus = getRegistrationStatus(comp);
 			const isCancelled = comp.cancelled_at !== null;
 			const isOpen = !isCancelled && (regStatus === 'open' || regStatus === 'on-the-spot');
 			const hasWaitlist = !isCancelled && regStatus === 'waitlist';
@@ -711,8 +712,9 @@
 				let color: string;
 				let shape: MarkerShape;
 				if (colorMode === 'status') {
-					color = getStatusHex(comp.wcif?.registrationStatus, comp.cancelled_at !== null).color;
-					shape = statusShape(comp.wcif?.registrationStatus, comp.cancelled_at !== null);
+					const status = getRegistrationStatus(comp);
+					color = getStatusHex(status, comp.cancelled_at !== null).color;
+					shape = statusShape(status, comp.cancelled_at !== null);
 				} else {
 					color = '#94a3b8';
 					if (isDriveable) color = '#22c55e';

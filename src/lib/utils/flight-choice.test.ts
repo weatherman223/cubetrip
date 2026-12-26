@@ -6,6 +6,7 @@ import { makeEnrichedCompetition, makeFlightResult } from '$lib/test-utils/fixtu
 import {
 	afterChoosingAgain,
 	isChoiceOutdated,
+	noteChoosingAgain,
 	shouldChooseAgain,
 	type Schedule
 } from './flight-choice';
@@ -85,6 +86,19 @@ describe('isChoiceOutdated', () => {
 	it('is true if the way back would be on another day', () => {
 		const sameDay = { ...events('333'), allowSameDayReturn: true, departureBufferMinutes: 120 };
 		expect(isChoiceOutdated(chosen(), comp(), sameDay)).toBe(true);
+	});
+
+	it('is no longer true once a search for it has started, until something changes again', () => {
+		const data = chosen();
+		const { wcif } = comp();
+		expect(isChoiceOutdated(data, comp({ wcif }), events('clock'))).toBe(true);
+		noteChoosingAgain(data);
+		expect(isChoiceOutdated(data, comp({ wcif }), events('clock'))).toBe(false);
+
+		expect(isChoiceOutdated(data, comp({ wcif }), events('333'))).toBe(false);
+		expect(isChoiceOutdated(data, comp({ wcif }), events('clock'))).toBe(true);
+		noteChoosingAgain(data);
+		expect(isChoiceOutdated(data, comp({ wcif: { ...wcif! } }), events('clock'))).toBe(true);
 	});
 
 	it('is false for a result that does not say what it was chosen by', () => {

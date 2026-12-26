@@ -236,6 +236,7 @@ import {
 	computeTargetReturnDate,
 	selectFilteredFlight,
 	fetchReturnFlights,
+	searchFailedAgain,
 	filterCatchableReturnFlights,
 	retryFailedAirportsForComp,
 	resolveOutboundSegments
@@ -3899,6 +3900,14 @@ describe('failedAirports reporting', () => {
 		const res = await searchFlightsForComp(comp, ['DEN'], 2);
 		expect(res.primary?.flight.destination).toBe('MSP');
 		expect(res.failedAirports).toBeUndefined();
+		expect(res.failedLookups).toEqual([
+			{
+				origin: 'DEN',
+				destination: 'MSP',
+				fallbackUrl: 'https://flights.google.com/den-msp-d1',
+				daysBefore: [1]
+			}
+		]);
 	});
 });
 
@@ -4088,6 +4097,30 @@ describe('retryFailedAirportsForComp', () => {
 		expect(merged.failedAirports).toEqual([existing.failedAirports![1]]);
 	});
 
+	it('takes only the retried route off failedLookups once it answers', async () => {
+		global.fetch = vi.fn().mockResolvedValue(makeFetchResponse([]));
+		const eau = makeEauFlight();
+		const failure = (destination: string, day: number) => ({
+			origin: 'DEN',
+			destination,
+			fallbackUrl: null,
+			daysBefore: [day]
+		});
+		const existing: CompFlightData = {
+			primary: eau,
+			cheaperAlt: null,
+			cheaperFromAlt: null,
+			fallbackUrl: null,
+			failedAirports: [failure('MSP', 1)],
+			failedLookups: [failure('MSP', 1), failure('EAU', 2)],
+			itineraries: [eau]
+		};
+		const merged = await retryFailedAirportsForComp(comp, existing, ['DEN'], {
+			probes: [failure('MSP', 1)]
+		});
+		expect(merged.failedLookups).toEqual([failure('EAU', 2)]);
+	});
+
 	it('returns existing untouched without fetching if AbortSignal is already aborted', async () => {
 		global.fetch = vi.fn();
 		const eau = makeEauFlight();
@@ -4116,6 +4149,137 @@ describe('retryFailedAirportsForComp', () => {
 		});
 		expect(global.fetch).not.toHaveBeenCalled();
 		expect(merged).toBe(existing);
+	});
+});
+
+describe('searchFailedAgain', () => {
+	const failure = (daysBefore: number, fallbackUrl: string | null = 'https://google/x') => ({
+		origin: 'DEN',
+		destination: 'MSP',
+		fallbackUrl,
+		daysBefore: [daysBefore]
+	});
+	const withFare = (price: number, extra: Partial<CompFlightData> = {}): CompFlightData => ({
+		primary: {
+			flight: makeFlightResult({ origin: 'DEN', destination: 'MSP', price }),
+			fetchedAt: '2026-12-01T00:00:00Z',
+			fallbackUrl: null,
+			daysBefore: 2
+		},
+		cheaperAlt: null,
+		cheaperFromAlt: null,
+		fallbackUrl: null,
+		...extra
+	});
+	const makeComps = (n: number) =>
+		Array.from({ length: n }, (_, i) =>
+			makeEnrichedCompetition({ id: `Comp${i}`, start_date: '2027-01-02', end_date: '2027-01-03' })
+		);
+	const error503 = { ok: false, status: 503, json: async () => ({}) } as unknown as Response;
+
+	beforeEach(() => {
+		vi.restoreAllMocks();
+		(findNearestAirports as ReturnType<typeof vi.fn>).mockReturnValue([
+			{ airport: { iata: 'MSP', latitude: 44.88, longitude: -93.22 }, distanceKm: 15 }
+		]);
+	});
+
+	it('finds the cheaper day that failed before, and takes the other days from the cache', async () => {
+		const asked: string[] = [];
+		global.fetch = vi.fn().mockImplementation((url: string) => {
+			const q = new URL(url, 'http://localhost').searchParams;
+			const day = q.get('departDate');
+			if (day) asked.push(day + (q.get('nocache') ? ' fresh' : ' cached'));
+			return Promise.resolve(
+				makeFetchResponse([
+					makeFlightResult({
+						origin: 'DEN',
+						destination: 'MSP',
+						price: day === '2027-01-01' ? 132 : 344,
+						departureTime: `${day}T10:00:00`,
+						arrivalTime: `${day}T13:00:00`
+					})
+				])
+			);
+		});
+		const [comp] = makeComps(1);
+		const existing = new Map([[comp.id, withFare(344, { failedLookups: [failure(1)] })]]);
+		const results = new Map<string, CompFlightData>();
+		await searchFailedAgain([comp], existing, ['DEN'], 2, (id, r, isNew) => {
+			expect(isNew).toBe(true);
+			results.set(id, r);
+		});
+
+		expect(asked).toEqual(['2027-01-01 fresh', '2026-12-31 cached']);
+		expect(results.get(comp.id)?.primary?.flight.price).toBe(132);
+		expect(results.get(comp.id)?.failedLookups).toBeUndefined();
+	});
+
+	it('uses the cache for a lookup that never reached the server', async () => {
+		const fetchMock = vi.fn().mockResolvedValue(makeFetchResponse([]));
+		global.fetch = fetchMock;
+		const [comp] = makeComps(1);
+		const existing = new Map([[comp.id, withFare(344, { failedLookups: [failure(1, null)] })]]);
+		await searchFailedAgain([comp], existing, ['DEN'], 1, () => {});
+		expect(fetchMock.mock.calls[0][0]).not.toContain('nocache');
+	});
+
+	it('keeps the earlier fare when everything fails again', async () => {
+		global.fetch = vi.fn().mockResolvedValue(error503);
+		const [comp] = makeComps(1);
+		const existing = new Map([[comp.id, withFare(344, { failedLookups: [failure(1)] })]]);
+		const onResult = vi.fn();
+		await searchFailedAgain([comp], existing, ['DEN'], 2, onResult);
+
+		expect(onResult).toHaveBeenCalledTimes(1);
+		const result: CompFlightData = onResult.mock.calls[0][1];
+		expect(result.primary?.flight.price).toBe(344);
+		expect(result.failedLookups).toHaveLength(2);
+		expect(onResult.mock.calls[0][2]).toBe(false);
+	});
+
+	it('searches five at a time in the order given and reports each one once', async () => {
+		let active = 0;
+		let peak = 0;
+		global.fetch = vi.fn().mockImplementation(async () => {
+			peak = Math.max(peak, ++active);
+			await new Promise((resolve) => setTimeout(resolve, 1));
+			active--;
+			return makeFetchResponse([]);
+		});
+		const comps = makeComps(12);
+		const started: string[] = [];
+		const done: string[] = [];
+		await searchFailedAgain(
+			comps,
+			new Map(),
+			['DEN'],
+			1,
+			(id) => done.push(id),
+			(e) => e.kind === 'start' && started.push(e.compId)
+		);
+		expect(peak).toBe(5);
+		expect(started).toEqual(comps.map((c) => c.id));
+		expect(done).toHaveLength(12);
+	});
+
+	it('changes nothing after it was stopped', async () => {
+		const controller = new AbortController();
+		global.fetch = vi.fn().mockImplementation(async () => {
+			controller.abort();
+			return makeFetchResponse([]);
+		});
+		const onResult = vi.fn();
+		await searchFailedAgain(
+			makeComps(8),
+			new Map(),
+			['DEN'],
+			1,
+			onResult,
+			undefined,
+			controller.signal
+		);
+		expect(onResult).not.toHaveBeenCalled();
 	});
 });
 

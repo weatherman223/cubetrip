@@ -7,6 +7,8 @@
 		fetchFlightsForCompetitions,
 		searchFlightsForComp,
 		retryFailedAirportsForComp,
+		getFailedLookups,
+		searchFailedAgain,
 		resolveOutboundSegments,
 		selectFilteredFlight,
 		fetchReturnFlights,
@@ -953,7 +955,8 @@
 						result.primary === null && existingFlight?.primary
 							? {
 									...existingFlight,
-									failedAirports: result.failedAirports ?? existingFlight.failedAirports
+									failedAirports: result.failedAirports ?? existingFlight.failedAirports,
+									failedLookups: result.failedLookups ?? existingFlight.failedLookups
 								}
 							: result;
 					if (result.primary === null && existingFlight?.primary) {
@@ -998,11 +1001,90 @@
 		setTimeout(() => setRefreshStatus(compId, null), 2500);
 	}
 
-	async function retryCompFailedAirports(
-		compId: string,
-		probes?: FailedAirportProbe[],
+	function updateBookmarkFare(comp: EnrichedCompetition, data: CompFlightData) {
+		if (!bookmarks.has(comp.id)) return;
+		const prefs = preferences.current;
+		const selected = selectFilteredFlight(data, comp, {
+			maxPrice: prefs.maxPrice,
+			maxStops: prefs.maxStops,
+			activeEvents: activeEventsByComp.get(comp.id),
+			arrivalBufferMinutes: prefs.arrivalBufferMinutes,
+			primaryHome: prefs.homeAirport
+		});
+		const primary = selected.primary ?? data.primary;
+		if (!primary) return;
+		bookmarks.updateFlightSnapshot(comp.id, {
+			price: primary.flight.price,
+			currency: primary.flight.currency || data.currency || prefs.currency,
+			route: `${primary.flight.origin} → ${primary.flight.destination}`
+		});
+	}
+
+	/** Search again for competitions that had failed lookups, using the cache for the rest. */
+	async function searchCompsAgain(
+		comps: EnrichedCompetition[],
+		onProgress?: (done: number) => void,
 		signal?: AbortSignal
 	) {
+		const prefs = preferences.current;
+		if (!prefs.homeAirport) return;
+		const byId = new Map(comps.map((c) => [c.id, c]));
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- not reactive state
+		const answered = new Set<string>();
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- not reactive state
+		const searching = new Set<string>();
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- not reactive state
+		const schedules = new Map<
+			string,
+			{ activeEventsKey: string; leaveEarlyLocal: string | null }
+		>();
+		try {
+			await searchFailedAgain(
+				comps,
+				flights,
+				[prefs.homeAirport, ...prefs.additionalHomeAirports.map((a) => a.iata)],
+				prefs.maxDaysBeforeComp,
+				(compId, result, isNew) => {
+					flights.set(compId, result);
+					if (isNew) {
+						lastSearchedSchedule.set(compId, schedules.get(compId)!);
+						syncDirtyComp(compId);
+					}
+					updateBookmarkFare(byId.get(compId)!, result);
+					onProgress?.(answered.add(compId).size);
+					searching.delete(compId);
+					setRefreshStatus(compId, result.failedLookups ? 'partial' : 'done');
+					setTimeout(() => setRefreshStatus(compId, null), 2500);
+				},
+				(event) => {
+					if (event.kind !== 'start' || searching.has(event.compId)) return;
+					searching.add(event.compId);
+					setRefreshStatus(event.compId, 'flights');
+				},
+				signal,
+				{
+					currency: prefs.currency,
+					maxStops: prefs.maxStops,
+					allowSameDayArrival: prefs.allowSameDayArrival,
+					allowSameDayReturn: prefs.allowSameDayReturn,
+					arrivalBufferMinutes: prefs.arrivalBufferMinutes,
+					departureBufferMinutes: prefs.departureBufferMinutes,
+					getCompOptions: (c) => {
+						const activeEvents = activeEventsByComp.get(c.id);
+						const leaveEarlyLocal = leaveEarlyByComp.get(c.id) ?? null;
+						const activeEventsKey = [...(activeEvents ?? [])].sort().join(',');
+						schedules.set(c.id, { activeEventsKey, leaveEarlyLocal });
+						return { activeEvents, leaveEarlyLocal };
+					}
+				}
+			);
+			dataFetchedAt = new Date().toISOString();
+		} finally {
+			for (const compId of searching) setRefreshStatus(compId, null);
+		}
+	}
+
+	async function retryCompFailedAirports(compId: string, probes?: FailedAirportProbe[]) {
 		const comp = competitions.find((c) => c.id === compId);
 		const existing = flights.get(compId);
 		const prefs = preferences.current;
@@ -1013,6 +1095,7 @@
 
 		const dist = distances.get(compId);
 		if (dist !== undefined && dist <= prefs.driveableRadius) return;
+		if (!probes) return searchCompsAgain([comp]);
 
 		const homeAirports = [prefs.homeAirport, ...prefs.additionalHomeAirports.map((a) => a.iata)];
 		const activeEvents = activeEventsByComp.get(compId);
@@ -1029,44 +1112,17 @@
 				allowSameDayReturn: prefs.allowSameDayReturn,
 				arrivalBufferMinutes: prefs.arrivalBufferMinutes,
 				departureBufferMinutes: prefs.departureBufferMinutes,
-				probes,
-				signal
+				probes
 			});
-			if (signal?.aborted) {
-				setRefreshStatus(compId, null);
-				return;
-			}
 			flights.set(compId, merged);
-			if (bookmarks.has(compId)) {
-				const selected = selectFilteredFlight(merged, comp, {
-					maxPrice: prefs.maxPrice,
-					maxStops: prefs.maxStops,
-					activeEvents,
-					arrivalBufferMinutes: prefs.arrivalBufferMinutes,
-					primaryHome: prefs.homeAirport
-				});
-				const primary = selected.primary ?? merged.primary;
-				if (primary) {
-					bookmarks.updateFlightSnapshot(compId, {
-						price: primary.flight.price,
-						currency: primary.flight.currency || merged.currency || prefs.currency,
-						route: `${primary.flight.origin} → ${primary.flight.destination}`
-					});
-				}
-			}
+			updateBookmarkFare(comp, merged);
 			dataFetchedAt = new Date().toISOString();
-			const retriedKeys = new Set(
-				(probes ?? existing.failedAirports ?? []).map((p) => `${p.origin}:${p.destination}`)
-			);
+			const retriedKeys = new Set(probes.map((p) => `${p.origin}:${p.destination}`));
 			const anyStillFailed = (merged.failedAirports ?? []).some((p) =>
 				retriedKeys.has(`${p.origin}:${p.destination}`)
 			);
 			setRefreshStatus(compId, anyStillFailed ? 'partial' : 'done');
 		} catch {
-			if (signal?.aborted) {
-				setRefreshStatus(compId, null);
-				return;
-			}
 			setRefreshStatus(compId, 'error');
 		}
 		setTimeout(() => setRefreshStatus(compId, null), 2500);
@@ -1077,29 +1133,34 @@
 			const dist = distances.get(c.id);
 			const isDriveable = dist !== undefined && dist <= preferences.current.driveableRadius;
 			if (isDriveable) return false;
-			return (flights.get(c.id)?.failedAirports?.length ?? 0) > 0;
+			return getFailedLookups(flights.get(c.id)).length > 0;
 		})
 	);
 
 	const failedRouteCount = $derived(
-		failedFlightComps.reduce((sum, c) => sum + (flights.get(c.id)?.failedAirports?.length ?? 0), 0)
+		failedFlightComps.reduce(
+			(sum, c) =>
+				sum +
+				new Set(getFailedLookups(flights.get(c.id)).map((p) => `${p.origin}:${p.destination}`))
+					.size,
+			0
+		)
 	);
 
 	async function retryAllFailedFlights() {
 		if (retryingAllFailed || flightsLoading || failedFlightComps.length === 0) return;
-		const compIds = failedFlightComps.map((c) => c.id);
+		const comps = failedFlightComps;
 		const controller = new AbortController();
 		retryAllAbortController = controller;
 		retryingAllFailed = true;
-		retryAllProgress = { done: 0, total: compIds.length };
+		retryAllProgress = { done: 0, total: comps.length };
 
 		try {
-			for (let i = 0; i < compIds.length; i++) {
-				if (controller.signal.aborted) break;
-				await retryCompFailedAirports(compIds[i], undefined, controller.signal);
-				if (controller.signal.aborted) break;
-				retryAllProgress = { done: i + 1, total: compIds.length };
-			}
+			await searchCompsAgain(
+				comps,
+				(done) => (retryAllProgress = { done, total: comps.length }),
+				controller.signal
+			);
 		} finally {
 			if (retryAllAbortController === controller) {
 				retryAllAbortController = null;

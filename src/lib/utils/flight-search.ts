@@ -1,7 +1,9 @@
 import type { EnrichedCompetition } from '$lib/server/wca/types';
 import type { FlightResult, FlightSearchResult, FlightSegmentRef } from '$lib/server/flights/types';
 import type { AirportFlight, CompFlightData, FailedAirportProbe } from '$lib/types';
+import { createCachedFetch } from './cached-lookups';
 import { findNearestAirports } from './airport-lookup';
+import { delay } from './delay';
 import { addMinutesToLocal, computeEffectiveWindow, getMissedEvents } from './enrich-wcif';
 import { serializeSegmentsParam } from './flight-segments';
 
@@ -104,7 +106,15 @@ export function computeTargetReturnDate(
 	return shiftDate(comp.end_date, 1);
 }
 
+/** The parts of `fetch` the flight search uses. */
+type FetchFlights = (
+	url: string,
+	init?: RequestInit
+) => Promise<Pick<Response, 'ok' | 'status' | 'headers' | 'json'>>;
+
 export interface FlightSearchOptions {
+	/** Used instead of `fetch`. */
+	fetchFlights?: FetchFlights;
 	currency?: string;
 	maxStops?: number | null;
 	activeEvents?: string[];
@@ -251,7 +261,11 @@ function buildFlightsApiUrl(params: {
 	return `/api/flights?${parts.join('&')}`;
 }
 
-async function fetchFlightsApi(url: string, signal?: AbortSignal): Promise<FlightApiFetchOutcome> {
+async function fetchFlightsApi(
+	url: string,
+	signal?: AbortSignal,
+	fetchFlights: FetchFlights = fetch
+): Promise<FlightApiFetchOutcome> {
 	if (signal?.aborted) {
 		return { ok: false, aborted: true, fallbackUrl: null };
 	}
@@ -262,7 +276,7 @@ async function fetchFlightsApi(url: string, signal?: AbortSignal): Promise<Fligh
 		try {
 			// Low priority: browsers allow ~6 connections per host, and slow flight
 			// lookups would otherwise hold up the quick WCIF requests behind them.
-			const res = await fetch(url, { signal, priority: 'low' });
+			const res = await fetchFlights(url, { signal, priority: 'low' });
 			if (res.status === 429 && attempt < MAX_429_RETRIES) {
 				const delayMs = parseRetryAfterMs(res.headers);
 				const slept = await abortableSleep(delayMs, signal);
@@ -334,6 +348,7 @@ export async function fetchFlightForAirport(
 	comp?: Pick<EnrichedCompetition, 'start_date' | 'wcif'>,
 	signal?: AbortSignal,
 	options?: {
+		fetchFlights?: FetchFlights;
 		currency?: string;
 		maxStops?: number | null;
 		activeEvents?: string[];
@@ -358,7 +373,7 @@ export async function fetchFlightForAirport(
 		maxStops: options?.maxStops
 	});
 
-	const outcome = await fetchFlightsApi(url, signal);
+	const outcome = await fetchFlightsApi(url, signal, options?.fetchFlights);
 	if (!outcome.ok) {
 		if (!outcome.aborted) {
 			emit({ kind: 'error', origin: homeAirport, destination: destIata, daysBefore });
@@ -411,6 +426,9 @@ const MAX_DAYS_BEFORE = 7;
 const MAX_CONCURRENT_COMPS = 5;
 const MAX_RETAINED_ITINERARIES = 12;
 const DETAILS_POLL_MS = 500;
+/** With 5 airports each, enough to fill one request for cached flights. */
+const CACHED_SEARCHES_PER_TURN = 24;
+const CACHED_REDRAW_MS = 100;
 
 interface DayResult {
 	daysBefore: number;
@@ -445,6 +463,7 @@ async function searchSingleDay(
 	comp?: Pick<EnrichedCompetition, 'start_date' | 'wcif'>,
 	signal?: AbortSignal,
 	options?: {
+		fetchFlights?: FetchFlights;
 		currency?: string;
 		maxStops?: number | null;
 		activeEvents?: string[];
@@ -617,6 +636,7 @@ export async function searchFlightsForComp(
 		arrivalBufferMinutes: options?.arrivalBufferMinutes
 	};
 	const daySearchOptions = {
+		fetchFlights: options?.fetchFlights,
 		currency,
 		maxStops: options?.maxStops,
 		activeEvents,
@@ -1362,8 +1382,69 @@ export async function fetchFlightsForCompetitions(
 
 	const newFlights = new Map<string, CompFlightData>();
 
+	let drawing: Promise<void> | undefined;
+	/** Many cached ones finish at once, and drawing each takes longer than searching it. */
+	const drawSoon = async () => {
+		await delay(CACHED_REDRAW_MS);
+		drawing = undefined;
+		if (!signal?.aborted) onUpdate(new Map(newFlights));
+	};
+
+	const fetchCached = createCachedFetch(signal);
+	/** Searches one competition using only answers the server has cached, or gives up. */
+	const searchCached = async (comp: EnrichedCompetition) => {
+		const attempt = new AbortController();
+		const fetchFlights = (url: string) =>
+			fetchCached(url).catch((err) => {
+				attempt.abort();
+				throw err;
+			});
+		const result = await searchFlightsForComp(
+			comp,
+			homeAirports,
+			maxDaysBeforeComp,
+			false,
+			undefined,
+			undefined,
+			attempt.signal,
+			{ ...options, fetchFlights }
+		).catch(() => null);
+		const idx = priority.indexOf(comp);
+		if (!result || attempt.signal.aborted || signal?.aborted || idx === -1) return;
+		newFlights.set(comp.id, result);
+		priority.splice(idx, 1);
+		drawing ??= drawSoon();
+	};
+
+	const triedCached = new Set<string>();
+	/**
+	 * Takes every competition that is ready and fully cached out of the queue at once. The
+	 * rest stay in it, as if this never ran. Runs again for those whose details arrive later.
+	 */
+	const takeCached = async () => {
+		const searches: Promise<void>[] = [];
+		for (const comp of [...priority]) {
+			if (triedCached.has(comp.id) || (skipClosed && isClosed(comp))) continue;
+			if (!comp.wcif && options?.detailsPending?.()) continue;
+			triedCached.add(comp.id);
+			searches.push(searchCached(comp));
+			// Starting them all in one go would freeze the page.
+			if (searches.length % CACHED_SEARCHES_PER_TURN === 0) await delay(0);
+		}
+		await Promise.all(searches);
+	};
+	let takingCached: Promise<void> | undefined;
+
 	const takeNext = async (bucket: EnrichedCompetition[]): Promise<EnrichedCompetition | null> => {
-		while (bucket.length > 0 && !signal?.aborted) {
+		while (!signal?.aborted) {
+			if (bucket === priority && homeAirports.length > 0) {
+				// Another one may have started since. What it's looking at must not be picked here.
+				do {
+					takingCached ??= takeCached().finally(() => (takingCached = undefined));
+					await takingCached;
+				} while (takingCached);
+			}
+			if (bucket.length === 0) break;
 			let idx = bucket.findIndex((c) => c.wcif !== null);
 			if (idx === -1) {
 				if (options?.detailsPending?.()) {
@@ -1414,6 +1495,7 @@ export async function fetchFlightsForCompetitions(
 	await runPhase(priority);
 	if (signal?.aborted) return newFlights;
 	await runPhase(deferred);
+	await drawing;
 
 	return newFlights;
 }

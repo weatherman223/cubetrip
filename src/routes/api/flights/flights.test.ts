@@ -545,6 +545,14 @@ describe('GET /api/flights', () => {
 		expect(new Set(keys).size).toBe(variants.length);
 	});
 
+	it('never scrapes with cached=only', async () => {
+		const response = await GET(event({ ...validParams, cached: 'only' }));
+		expect(response.status).toBe(504);
+		expect((await response.json()).code).toBe('NOT_CACHED');
+		expect(flightProvider.searchFlights).not.toHaveBeenCalled();
+		expect(setCache).not.toHaveBeenCalled();
+	});
+
 	it('returns 400 for invalid outboundSegments cases', async () => {
 		const badCases: Array<Record<string, string>> = [
 			{

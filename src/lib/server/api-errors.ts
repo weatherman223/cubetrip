@@ -8,6 +8,7 @@ export type ApiErrorCode =
 	| 'RATE_LIMITED'
 	| 'UPSTREAM_UNAVAILABLE'
 	| 'SCRAPE_UNAVAILABLE'
+	| 'NOT_CACHED'
 	| 'INTERNAL_ERROR';
 
 export function apiError(

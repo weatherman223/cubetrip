@@ -2,6 +2,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { CompFlightData } from '$lib/types';
 import { makeEnrichedCompetition, makeFlightResult } from '$lib/test-utils/fixtures';
 
+// Nothing is cached here. See cached-search.test.ts for when something is.
+vi.mock('./cached-lookups', () => ({
+	createCachedFetch: () => () => Promise.reject(new Error('Not cached'))
+}));
+
 vi.mock('./airport-lookup', () => ({
 	findNearestAirports: vi.fn(() => [
 		{
@@ -2650,8 +2655,7 @@ describe('fetchFlightsForCompetitions', () => {
 		);
 
 		// Wait for the initial pool of 5 workers to issue their fetches.
-		await new Promise((r) => setTimeout(r, 0));
-		expect(global.fetch).toHaveBeenCalledTimes(5);
+		await vi.waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(5));
 
 		controller.abort();
 		const result = await searchPromise;
@@ -2695,15 +2699,14 @@ describe('fetchFlightsForCompetitions', () => {
 				1,
 				undefined,
 				skipClosed,
-				undefined,
+				({ kind, compId, destination, daysBefore }) => {
+					// Every search starts with the nearest airport, the day before.
+					if (kind !== 'start' || destination !== 'LAX' || daysBefore !== 1) return;
+					const hadDetails = comps.find((c) => c.id === compId)?.wcif !== null;
+					started.push({ id: compId, hadDetails });
+				},
 				signal,
-				{
-					detailsPending: pending,
-					getCompOptions: (c) => {
-						started.push({ id: c.id, hadDetails: c.wcif !== null });
-						return {};
-					}
-				}
+				{ detailsPending: pending }
 			);
 			return { started, promise };
 		}

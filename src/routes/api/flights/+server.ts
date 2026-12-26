@@ -28,6 +28,7 @@ const ALLOWED_MAX_STOPS = new Set(['0', '1', '2']);
  * (without `returnDate`), scrapes Google Flights as a paired round-trip so returned
  * flights carry exact round-trip total prices and direct booking URLs.
  * Concurrent requests for the same route are coalesced into a single upstream fetch.
+ * With `cached=only` it never scrapes: a route that isn't cached is a 504.
  * Response: { flights: FlightResult[], fetchedAt: string, fallbackUrl: string, roundTripFallbackUrl?: string, pricingMode: 'round-trip-total' | 'one-way' }
  * Errors: 400 (bad params), 429 (queue full), 503 (scrape failure)
  */
@@ -196,6 +197,10 @@ export const GET: RequestHandler = async ({ url }) => {
 				pricingMode
 			});
 		}
+	}
+
+	if (url.searchParams.get('cached') === 'only') {
+		return apiError('NOT_CACHED', 'Not in the cache', 504);
 	}
 
 	try {

@@ -99,6 +99,27 @@ describe('utcToVenueLocal', () => {
 		}
 	});
 
+	it('converts each instant once per timezone, and again only after the cache fills', () => {
+		const format = vi.spyOn(Intl.DateTimeFormat.prototype, 'formatToParts');
+		const first = Date.UTC(2030, 0, 1);
+		const minute = (n: number) => new Date(first + n * 60_000).toISOString();
+		try {
+			expect(utcToVenueLocal(minute(0), 'Asia/Tokyo')).toBe('2030-01-01T09:00:00');
+			expect(utcToVenueLocal(minute(0), 'Asia/Tokyo')).toBe('2030-01-01T09:00:00');
+			expect(format).toHaveBeenCalledTimes(1);
+
+			expect(utcToVenueLocal(minute(0), 'UTC')).toBe('2030-01-01T00:00:00');
+			expect(format).toHaveBeenCalledTimes(2);
+
+			for (let n = 1; n <= 10_000; n++) utcToVenueLocal(minute(n), 'Asia/Tokyo');
+			const before = format.mock.calls.length;
+			expect(utcToVenueLocal(minute(0), 'Asia/Tokyo')).toBe('2030-01-01T09:00:00');
+			expect(format).toHaveBeenCalledTimes(before + 1);
+		} finally {
+			format.mockRestore();
+		}
+	});
+
 	it('formats midnight as 00, not 24', () => {
 		// 05:00Z = midnight in Denver (MDT, UTC-6)... use a case landing exactly on 00:xx
 		expect(utcToVenueLocal('2026-08-15T06:00:00Z', 'America/Denver')).toBe('2026-08-15T00:00:00');

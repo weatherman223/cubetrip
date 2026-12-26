@@ -1436,13 +1436,29 @@ export async function fetchFlightsForCompetitions(
 
 	options = { ...options, cachedFlights };
 
-	// Competitions answered from the cache come in bursts. Drawing each one is slow and
+	// Only competitions that needed a lookup take long enough to report progress on.
+	const lookedUp = new Set<string>();
+	const reportRoute = onRouteEvent;
+	const reportDay = onDayProgress;
+	onRouteEvent = (event) => {
+		lookedUp.add(event.compId);
+		reportRoute?.(event);
+	};
+	onDayProgress = (compId, daysCompleted, totalDays) => {
+		if (lookedUp.has(compId)) reportDay?.(compId, daysCompleted, totalDays);
+	};
+
+	// The others are answered from the cache, in bursts. Drawing each one is slow and
 	// drawing all of them at once freezes the page, so show a few, let the browser catch
 	// up, then carry on. Hidden tabs have nothing to draw and slow timers down to one a
 	// second or less, so there the search doesn't wait.
 	let undrawn = 0;
 	let drawing: Promise<void> | undefined;
-	const showCached = (): Promise<void> | undefined => {
+	const show = (compId: string): Promise<void> | undefined => {
+		if (lookedUp.has(compId)) {
+			onUpdate(new Map(newFlights));
+			return undefined;
+		}
 		undrawn++;
 		drawing ??= new Promise<void>((resolve) => setTimeout(resolve)).then(() => {
 			undrawn = 0;
@@ -1480,27 +1496,20 @@ export async function fetchFlightsForCompetitions(
 			let comp: EnrichedCompetition | null;
 			while ((comp = await takeNext(bucket)) !== null) {
 				const { id } = comp;
-				let usedNetwork = false;
 				try {
 					const result = await searchFlightsForComp(
 						comp,
 						homeAirports,
 						maxDaysBeforeComp,
 						false,
-						(done, total) => {
-							if (usedNetwork) onDayProgress?.(id, done, total);
-						},
-						(event) => {
-							usedNetwork = true;
-							onRouteEvent?.(event);
-						},
+						onDayProgress ? (done, total) => onDayProgress(id, done, total) : undefined,
+						onRouteEvent,
 						signal,
 						options
 					);
 					if (signal?.aborted) return;
 					newFlights.set(id, result);
-					if (usedNetwork) onUpdate(new Map(newFlights));
-					else await showCached();
+					await show(id);
 				} catch {
 					if (signal?.aborted) return;
 				}

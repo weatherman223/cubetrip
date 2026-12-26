@@ -2882,8 +2882,9 @@ describe('fetchFlightsForCompetitions', () => {
 				1,
 				undefined,
 				skipClosed,
-				({ kind, compId }) => {
-					if (kind !== 'start' || started.some((s) => s.id === compId)) return;
+				({ kind, compId, destination, daysBefore }) => {
+					// Every search starts with the nearest airport, the day before.
+					if (kind !== 'start' || destination !== 'LAX' || daysBefore !== 1) return;
 					const hadDetails = comps.find((c) => c.id === compId)?.wcif !== null;
 					started.push({ id: compId, hadDetails });
 				},

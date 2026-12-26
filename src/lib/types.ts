@@ -37,6 +37,8 @@ export interface CompFlightData {
 	/** Routes that errored during search (so user can manually refresh) */
 	failedAirports?: FailedAirportProbe[];
 	itineraries?: AirportFlight[];
+	/** Every route and departure day with flights, also those left out of `itineraries` */
+	servedRoutes?: string[];
 	returnDateUsed?: string;
 	returnItineraries?: FlightResult[];
 	returnRoute?: { origin: string; destination: string } | null;

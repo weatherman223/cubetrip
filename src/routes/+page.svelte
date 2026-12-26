@@ -4,7 +4,6 @@
 	import type { CompFlightData, FailedAirportProbe } from '$lib/types';
 	import { retryUnknownComps } from '$lib/utils/wcif-retry';
 	import {
-		fetchFlightsForCompetitions,
 		searchFlightsForComp,
 		retryFailedAirportsForComp,
 		resolveOutboundSegments,
@@ -13,6 +12,7 @@
 		shiftDate,
 		type RouteEvent
 	} from '$lib/utils/flight-search';
+	import { searchFlightsTwice } from '$lib/utils/recheck-flights';
 	import { findNearestAirports } from '$lib/utils/airport-lookup';
 	import { formatMoney } from '$lib/utils/currency';
 	import { enrichWCIF } from '$lib/utils/enrich-wcif';
@@ -471,7 +471,11 @@
 			flightDayProgress.clear();
 			routeEvents = [];
 			const homeAirports = [homeAirport, ...prefs.additionalHomeAirports.map((a) => a.iata)];
-			fetchFlightsForCompetitions(
+			searchFlightsTwice(
+				() => {
+					finishLoading();
+					freezeCostOrder();
+				},
 				searchPool,
 				homeAirports,
 				distances,
@@ -508,11 +512,7 @@
 						leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
 					}),
 					// The controller stays until expired details have been checked too.
-					detailsPending: (c) => (c.wcif ? wcifAbortController !== null : wcifRetriesInFlight),
-					onRecheck: () => {
-						finishLoading();
-						freezeCostOrder();
-					}
+					detailsPending: (c) => (c.wcif ? wcifAbortController !== null : wcifRetriesInFlight)
 				}
 			).then(finishLoading);
 		});

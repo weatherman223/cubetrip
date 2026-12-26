@@ -498,7 +498,8 @@
 						activeEvents: activeEventsByComp.get(c.id),
 						leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
 					}),
-					detailsPending: () => wcifRetriesInFlight
+					// The controller stays until expired details have been checked too.
+					detailsPending: (c) => (c.wcif ? wcifAbortController !== null : wcifRetriesInFlight)
 				}
 			).then(() => {
 				if (gen === flightGeneration) {
@@ -561,7 +562,9 @@
 
 		wcifAbortController?.abort();
 		wcifAbortController = null;
-		const targetIds = new Set(scoped.filter((c) => c.wcif === null).map((c) => c.id));
+		const targetIds = new Set(
+			scoped.filter((c) => c.wcif === null || c.wcif.staleFrom).map((c) => c.id)
+		);
 		if (targetIds.size === 0) {
 			wcifRetriesInFlight = false;
 			wcifRateLimited = false;
@@ -572,30 +575,36 @@
 		const controller = new AbortController();
 		wcifAbortController = controller;
 		const gen = ++retryGeneration;
-		wcifRetriesInFlight = true;
+		// Expired details are already on screen, so checking them holds nothing up.
+		wcifRetriesInFlight = scoped.some((c) => c.wcif === null);
 		wcifRateLimited = false;
-		retryUnknownComps(
-			competitions,
-			(updated) => {
-				if (gen === retryGeneration) competitions = updated;
-			},
-			{
-				targetIds,
-				signal: controller.signal,
-				onRateLimitChange: (limited) => {
-					if (gen !== retryGeneration) return;
-					wcifRateLimited = limited;
-					if (limited) flightsReleased = true;
+		const { signal } = controller;
+		const showUpdated = (updated: EnrichedCompetition[]) => {
+			if (gen === retryGeneration) competitions = updated;
+		};
+		retryUnknownComps(competitions, showUpdated, {
+			targetIds,
+			signal,
+			expired: 'accept',
+			onRateLimitChange: (limited) => {
+				if (gen !== retryGeneration) return;
+				wcifRateLimited = limited;
+				if (limited) flightsReleased = true;
+			}
+		})
+			.finally(() => {
+				if (gen === retryGeneration) {
+					wcifRetriesInFlight = false;
+					wcifRateLimited = false;
+					flightsReleased = false;
 				}
-			}
-		).finally(() => {
-			if (gen === retryGeneration) {
-				wcifRetriesInFlight = false;
-				wcifRateLimited = false;
-				flightsReleased = false;
+			})
+			.then(() =>
+				retryUnknownComps(competitions, showUpdated, { targetIds, signal, expired: 'recheck' })
+			)
+			.finally(() => {
 				if (wcifAbortController === controller) wcifAbortController = null;
-			}
-		});
+			});
 	});
 
 	// Filter + sort

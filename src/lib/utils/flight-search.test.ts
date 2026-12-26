@@ -2667,7 +2667,8 @@ describe('fetchFlightsForCompetitions', () => {
 	describe('while WCIF details are still loading', () => {
 		const details = (
 			registrationStatus: 'open' | 'closed',
-			scheduleEndTime: string | null = null
+			scheduleEndTime: string | null = null,
+			staleFrom?: string
 		) => ({
 			onTheSpotRegistration: false,
 			competitorLimit: 100,
@@ -2675,7 +2676,8 @@ describe('fetchFlightsForCompetitions', () => {
 			registrationStatus,
 			scheduleStartTime: null,
 			scheduleEndTime,
-			venueTimezone: null
+			venueTimezone: null,
+			staleFrom
 		});
 		const comp = (id: string, wcif: ReturnType<typeof details> | null) =>
 			makeEnrichedCompetition({ id, latitude_degrees: 34, longitude_degrees: -118, wcif });
@@ -2769,6 +2771,24 @@ describe('fetchFlightsForCompetitions', () => {
 			await vi.advanceTimersByTimeAsync(1000);
 			await promise;
 			expect(started).toEqual([{ id: 'NoDetails', hadDetails: false }]);
+		});
+
+		it('holds a comp that old details call closed until they are checked again', async () => {
+			let pending = true;
+			const old = () => details('closed', null, '2025-08-01T00:00:00.000Z');
+			const [reopened, stillClosed] = [comp('Reopened', old()), comp('StillClosed', old())];
+			const { started, promise } = run([reopened, stillClosed], () => pending, {
+				skipClosed: true
+			});
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(started).toEqual([]);
+
+			reopened.wcif = details('open');
+			await vi.advanceTimersByTimeAsync(1000);
+			pending = false;
+			await vi.advanceTimersByTimeAsync(1000);
+			await promise;
+			expect(started.map((s) => s.id)).toEqual(['Reopened']);
 		});
 
 		it('abort ends the wait immediately', async () => {

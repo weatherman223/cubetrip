@@ -118,10 +118,11 @@ export interface FlightSearchOptions {
 		leaveEarlyLocal?: string | null;
 	};
 	/**
-	 * True while WCIF details are still loading. Competitions without details then
-	 * wait their turn instead of being searched without a schedule or status.
+	 * True while this competition's WCIF details are still loading, or being checked
+	 * again. Until then it waits its turn if it has no details, or old ones that say
+	 * closed: it may have reopened.
 	 */
-	detailsPending?: () => boolean;
+	detailsPending?: (comp: EnrichedCompetition) => boolean;
 }
 
 /**
@@ -1362,15 +1363,15 @@ export async function fetchFlightsForCompetitions(
 
 	const newFlights = new Map<string, CompFlightData>();
 
+	const isReady = (c: EnrichedCompetition) => c.wcif !== null && !(c.wcif.staleFrom && isClosed(c));
+
 	const takeNext = async (bucket: EnrichedCompetition[]): Promise<EnrichedCompetition | null> => {
 		while (bucket.length > 0 && !signal?.aborted) {
-			let idx = bucket.findIndex((c) => c.wcif !== null);
+			let idx = bucket.findIndex(isReady);
+			if (idx === -1) idx = bucket.findIndex((c) => !options?.detailsPending?.(c));
 			if (idx === -1) {
-				if (options?.detailsPending?.()) {
-					await abortableSleep(DETAILS_POLL_MS, signal);
-					continue;
-				}
-				idx = 0;
+				await abortableSleep(DETAILS_POLL_MS, signal);
+				continue;
 			}
 			const [comp] = bucket.splice(idx, 1);
 			if (bucket === priority && isClosed(comp)) {

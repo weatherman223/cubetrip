@@ -27,6 +27,14 @@ interface StatusRow {
 }
 
 const statusMap: Record<string, StatusRow> = {
+	// Open by its dates, but the number of free places hasn't loaded yet.
+	'open-unchecked': {
+		label: 'OPEN OR FULL',
+		color: '#94a3b8',
+		deep: '#334155',
+		bg: 'bg-airline-slate',
+		dot: 'bg-airline-amber'
+	},
 	open: {
 		label: 'BOARDING',
 		color: '#22c55e',

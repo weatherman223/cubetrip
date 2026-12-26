@@ -16,7 +16,7 @@
 	} from '$lib/utils/flight-search';
 	import { findNearestAirports } from '$lib/utils/airport-lookup';
 	import { formatMoney } from '$lib/utils/currency';
-	import { enrichWCIF } from '$lib/utils/enrich-wcif';
+	import { enrichWCIF, getRegistrationStatus } from '$lib/utils/enrich-wcif';
 	import DateRangePicker from '$lib/components/DateRangePicker.svelte';
 	import CompetitionList from '$lib/components/CompetitionList.svelte';
 	import CompetitionDrawer from '$lib/components/CompetitionDrawer.svelte';
@@ -609,14 +609,7 @@
 		let result: typeof competitions = sortedCompetitions;
 
 		if (hideClosed) {
-			result = result.filter(
-				(c) =>
-					c.wcif === null ||
-					c.wcif.registrationStatus === 'open' ||
-					c.wcif.registrationStatus === 'waitlist' ||
-					c.wcif.registrationStatus === 'on-the-spot' ||
-					c.wcif.registrationStatus === 'not-open-yet'
-			);
+			result = result.filter((c) => getRegistrationStatus(c) !== 'closed');
 		}
 
 		return result;
@@ -705,7 +698,7 @@
 	const detailsRank = $derived(rankOf(sortedCompetitions));
 
 	const closedCount = $derived(
-		locationFilteredCompetitions.filter((c) => c.wcif?.registrationStatus === 'closed').length
+		locationFilteredCompetitions.filter((c) => getRegistrationStatus(c) === 'closed').length
 	);
 	const waitlistCount = $derived(
 		locationFilteredCompetitions.filter((c) => c.wcif?.registrationStatus === 'waitlist').length

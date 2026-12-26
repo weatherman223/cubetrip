@@ -3,7 +3,12 @@ import type { FlightResult, FlightSearchResult, FlightSegmentRef } from '$lib/se
 import type { AirportFlight, CompFlightData, FailedAirportProbe } from '$lib/types';
 import { findNearestAirports } from './airport-lookup';
 import { untilAnswered } from './connection.svelte';
-import { addMinutesToLocal, computeEffectiveWindow, getMissedEvents } from './enrich-wcif';
+import {
+	addMinutesToLocal,
+	computeEffectiveWindow,
+	getMissedEvents,
+	getRegistrationStatus
+} from './enrich-wcif';
 import { serializeSegmentsParam } from './flight-segments';
 import { findTopOnScreen, type ScreenRank } from './screen-order';
 
@@ -1524,8 +1529,7 @@ export async function fetchFlightsForCompetitions(
 		if (firstPriceMisses + firstPricesInFlight >= maxMisses) return null;
 		const rank = options?.getRank?.();
 		// Until its details load, a competition past its closing date may be closed or on-the-spot.
-		const isOpen = (c: EnrichedCompetition) =>
-			c.wcif ? !isClosed(c) : !c.cancelled_at && !(Date.parse(c.registration_close) < Date.now());
+		const isOpen = (c: EnrichedCompetition) => getRegistrationStatus(c) !== 'closed';
 		const at = (c: EnrichedCompetition) => (rank ? (rank.get(c.id) ?? Infinity) : 0);
 		const shown = comps.filter((c) => isOpen(c) && at(c) < Infinity).sort((a, b) => at(a) - at(b));
 		const comp = shown.find((c) => awaitingFirstPrice.has(c.id) && priority.includes(c));

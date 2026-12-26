@@ -57,25 +57,52 @@ export function computeScheduleTimes(wcif: WCIFPublicData): {
 	return { start: earliest, end: latest };
 }
 
+function statusFromDates(
+	cancelledAt: string | null,
+	openTime: string,
+	closeTime: string
+): 'not-open-yet' | 'open' | 'closed' {
+	if (cancelledAt !== null) return 'closed';
+
+	const now = new Date();
+	const open = new Date(openTime);
+	if (now >= open && now <= new Date(closeTime)) return 'open';
+	return now < open ? 'not-open-yet' : 'closed';
+}
+
 export function computeRegistrationStatus(
 	cancelledAt: string | null,
 	wcif: WCIFPublicData
 ): RegistrationStatus {
-	if (cancelledAt !== null) return 'closed';
+	const { openTime, closeTime, onTheSpotRegistration } = wcif.registrationInfo;
+	const byDate = statusFromDates(cancelledAt, openTime, closeTime);
 
-	const now = new Date();
-	const open = new Date(wcif.registrationInfo.openTime);
-	const close = new Date(wcif.registrationInfo.closeTime);
-
-	if (now >= open && now <= close) {
-		if (wcif.competitorLimit !== null && wcif.competitorCount >= wcif.competitorLimit) {
-			return 'waitlist';
-		}
-		return 'open';
+	if (byDate === 'open') {
+		const full = wcif.competitorLimit !== null && wcif.competitorCount >= wcif.competitorLimit;
+		return full ? 'waitlist' : 'open';
 	}
-	if (now < open) return 'not-open-yet';
-	if (wcif.registrationInfo.onTheSpotRegistration) return 'on-the-spot';
-	return 'closed';
+	if (byDate === 'closed' && cancelledAt === null && onTheSpotRegistration) return 'on-the-spot';
+	return byDate;
+}
+
+/**
+ * A competition's status from its details, or from the dates in WCA's list until they load.
+ * The list can't tell open from full, so that is `open-unchecked`. It also leaves out
+ * on-the-spot registration, so a `closed` competition can still become `on-the-spot`.
+ */
+export function getRegistrationStatus(
+	comp: Pick<
+		EnrichedCompetition,
+		'wcif' | 'cancelled_at' | 'registration_open' | 'registration_close'
+	>
+): RegistrationStatus | 'open-unchecked' {
+	if (comp.wcif) return comp.wcif.registrationStatus;
+	const byDate = statusFromDates(
+		comp.cancelled_at,
+		comp.registration_open,
+		comp.registration_close
+	);
+	return byDate === 'open' ? 'open-unchecked' : byDate;
 }
 
 interface RoundAccumulator {

@@ -14,6 +14,12 @@ describe('getStatusHex', () => {
 		});
 	});
 
+	it('does not claim free places before they are checked', () => {
+		const { label, color } = getStatusHex('open-unchecked');
+		expect(label).toBe('OPEN OR FULL');
+		expect(color).not.toBe(getStatusHex('open').color);
+	});
+
 	it('maps waitlist → WAITLIST amber', () => {
 		expect(getStatusHex('waitlist')).toEqual({
 			label: 'WAITLIST',
@@ -70,6 +76,7 @@ describe('getStatusHex', () => {
 			return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
 		};
 		for (const status of [
+			'open-unchecked',
 			'open',
 			'on-the-spot',
 			'waitlist',

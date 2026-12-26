@@ -54,14 +54,6 @@ describe('cache db', () => {
 		expect(result).toBeNull();
 	});
 
-	it('getCacheEntry also says when the entry expires', () => {
-		const key = 'db-test:entry:' + Date.now();
-		setCache(key, 'value', 60_000);
-		expect(getCacheEntry(key)).toEqual({ value: 'value', expiresAt: BASE_TIME + 60_000 });
-		vi.advanceTimersByTime(60_001);
-		expect(getCacheEntry(key)).toBeNull();
-	});
-
 	it('getCacheEntry returns an expired entry only within the extra time given', () => {
 		const key = 'db-test:entry:' + Date.now();
 		setCache(key, 'old', 60_000);

@@ -322,24 +322,26 @@ describe('searchFlightsTwice', () => {
 		expect([...cards.keys()]).toEqual(['A', 'Reopened']);
 	});
 
-	it('takes expired answers from the batch only the first time, and fresh ones later', async () => {
-		const route = 'DEN:LAX:2025-08-14:2025-08-16';
+	it('takes expired answers from the cache only in the first search', async () => {
 		const single = vi.mocked(fetch).getMockImplementation()!;
-		let batches = 0;
+		const queries: string[] = [];
 		vi.mocked(fetch).mockImplementation(async (url, init) => {
 			if (url !== '/api/flights/cached') return single(url, init);
-			// By the second search another competition's lookup has found flights here.
-			const body = {
-				fetchedAt: READ_AT,
-				...(batches++ === 0 ? { flights: [], stale: true } : { flights: [lax] })
-			};
-			return new Response(
-				JSON.stringify({ answers: [{ route, status: 200, body, expiresInMs: 60_000 }] })
-			);
+			const answers = (JSON.parse(init!.body as string) as string[]).map((query) => {
+				queries.push(query);
+				if (query.includes('destination=SFO')) return { status: 200, body: { flights: [sfo] } };
+				// Expired, so it isn't in the cache for a search that wants a fresh answer.
+				return query.includes('stale=1')
+					? { status: 200, body: { flights: [], stale: true } }
+					: null;
+			});
+			return new Response(JSON.stringify(answers));
 		});
+		server = ({ to }) => answer([to === 'LAX' ? lax : sfo]);
 		const { done, goesTo } = run([comp('A')]);
 		await done;
-		expect(asked).toEqual(['SFO or expired', 'SFO']);
+		expect(queries.map((q) => q.includes('stale=1'))).toEqual([true, true, false, false]);
+		expect(asked).toEqual(['LAX', 'SFO']);
 		expect(goesTo('A')).toBe('LAX');
 	});
 });

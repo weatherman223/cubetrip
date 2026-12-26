@@ -15,10 +15,9 @@ vi.mock('$lib/server/flights', () => ({
 	flightProvider: { searchFlights: vi.fn() }
 }));
 
-const { getCache } = vi.hoisted(() => ({ getCache: vi.fn() }));
 vi.mock('$lib/server/cache', () => ({
-	getCache,
-	getCacheEntry: vi.fn(),
+	getCache: vi.fn(() => null),
+	getCacheEntry: vi.fn(() => null),
 	setCache: vi.fn(),
 	deleteCache: vi.fn(),
 	TTL: {
@@ -52,7 +51,7 @@ vi.mock('$lib/server/flights/request-queue', () => {
 
 import { GET } from './+server';
 import { flightProvider } from '$lib/server/flights';
-import { getCacheEntry, setCache, deleteCache, TTL } from '$lib/server/cache';
+import { getCache, getCacheEntry, setCache, deleteCache, TTL } from '$lib/server/cache';
 import { withCoalesce } from '$lib/server/cache/coalesce';
 import { encodeFlightSearch, buildFlightsUrl } from '$lib/server/flights/protobuf-encoder';
 import { QueueFullError } from '$lib/server/flights/request-queue';
@@ -66,18 +65,12 @@ const validParams = {
 	returnDate: '2025-08-05'
 };
 
-/** Rows a test gives to `getCache`, still valid. */
-const readRow = (key: string) => {
-	const value = getCache(key);
-	return value ? { value, expiresAt: Infinity } : null;
-};
-
 describe('GET /api/flights', () => {
 	beforeEach(() => {
 		vi.useFakeTimers({ now: new Date('2025-07-01T00:00:00Z') });
 		vi.mocked(flightProvider.searchFlights).mockReset();
 		vi.mocked(getCache).mockReset().mockReturnValue(null);
-		vi.mocked(getCacheEntry).mockReset().mockImplementation(readRow);
+		vi.mocked(getCacheEntry).mockReset().mockReturnValue(null);
 		vi.mocked(setCache).mockReset();
 		vi.mocked(deleteCache).mockReset();
 		vi.mocked(withCoalesce).mockClear();
@@ -609,6 +602,14 @@ describe('GET /api/flights', () => {
 		expect(new Set(keys).size).toBe(variants.length);
 	});
 
+	it('never scrapes with cached=only', async () => {
+		const response = await GET(event({ ...validParams, cached: 'only' }));
+		expect(response.status).toBe(504);
+		expect((await response.json()).code).toBe('NOT_CACHED');
+		expect(flightProvider.searchFlights).not.toHaveBeenCalled();
+		expect(setCache).not.toHaveBeenCalled();
+	});
+
 	it('returns 400 for invalid outboundSegments cases', async () => {
 		const badCases: Array<Record<string, string>> = [
 			{
@@ -660,11 +661,11 @@ describe('GET /api/flights', () => {
 		const SUFFIX = 'DEN:LAX:2025-08-01:2025-08-05';
 		/** Rows that expired an hour ago, for whatever key is asked for. */
 		const expireRows = (...keys: string[]) =>
-			vi.mocked(getCacheEntry).mockImplementation((key: string, maxStaleMs = 0) => {
-				if (!keys.includes(key)) return readRow(key);
-				if (maxStaleMs < 3600_000) return null;
-				return { value: true as never, expiresAt: Date.now() - 3600_000 };
-			});
+			vi
+				.mocked(getCacheEntry)
+				.mockImplementation((key: string) =>
+					keys.includes(key) ? { value: true as never, expiresAt: Date.now() - 3600_000 } : null
+				);
 
 		beforeEach(() => {
 			vi.mocked(flightProvider.searchFlights).mockResolvedValue({

@@ -1,28 +1,21 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { flightProvider } from '$lib/server/flights';
-import { setCache, deleteCache, TTL } from '$lib/server/cache';
+import { getCache, getCacheEntry, setCache, deleteCache, TTL, MAX_STALE } from '$lib/server/cache';
 import { withCoalesce } from '$lib/server/cache/coalesce';
-import type { FlightResult, FlightSegmentRef } from '$lib/server/flights/types';
+import type { FlightResult, FlightSearchResult, FlightSegmentRef } from '$lib/server/flights/types';
 import { encodeFlightSearch, buildFlightsUrl } from '$lib/server/flights/protobuf-encoder';
 import { QueueFullError } from '$lib/server/flights/request-queue';
-import {
-	DEFAULT_CURRENCY,
-	IATA_RE,
-	currencyKeySuffix,
-	flightCacheKeys,
-	googleFlightsUrl,
-	isAllowedMaxStops,
-	isSupportedCurrency,
-	readCachedAnswer
-} from '$lib/server/flights/route-cache';
 import { parseSegmentsParam, serializeSegmentsParam } from '$lib/utils/flight-segments';
 import { isValidDate } from '$lib/utils/validation';
 import { logger } from '$lib/server/logger';
 import { apiError } from '$lib/server/api-errors';
 
+const IATA_RE = /^[A-Z]{3}$/;
 /** Up to 7 airports per side, for a combined round-trip search. */
 const IATA_LIST_RE = /^[A-Z]{3}(,[A-Z]{3}){0,6}$/;
+const SUPPORTED_CURRENCIES = new Set(['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY']);
+const ALLOWED_MAX_STOPS = new Set(['0', '1', '2']);
 
 /**
  * GET /api/flights?origin=DEN&destination=LAX&departDate=YYYY-MM-DD[&returnDate=YYYY-MM-DD][&outboundDepartDate=YYYY-MM-DD][&outboundSegments=...][&currency=USD][&maxStops=0|1|2]
@@ -42,6 +35,7 @@ const IATA_LIST_RE = /^[A-Z]{3}(,[A-Z]{3}){0,6}$/;
  * `?stale=1` also accepts an expired "no flights" answer up to 12 hours old, returned with
  * `stale: true` and its real `fetchedAt`. It never applies to fares.
  * Concurrent requests for the same route are coalesced into a single upstream fetch.
+ * With `cached=only` it never scrapes: a route that isn't cached is a 504.
  * Response: { flights: FlightResult[], fetchedAt: string, fallbackUrl: string, roundTripFallbackUrl?: string, pricingMode: 'round-trip-total' | 'one-way' }
  * Errors: 400 (bad params), 429 (queue full), 503 (scrape failure)
  */
@@ -104,8 +98,8 @@ export const GET: RequestHandler = async ({ url }) => {
 		outboundSegments = parsed;
 	}
 
-	const currency = currencyParam !== null ? currencyParam.toUpperCase() : DEFAULT_CURRENCY;
-	if (!isSupportedCurrency(currency)) {
+	const currency = currencyParam !== null ? currencyParam.toUpperCase() : 'USD';
+	if (!SUPPORTED_CURRENCIES.has(currency)) {
 		return apiError(
 			'INVALID_PARAMETER',
 			'Unsupported currency (allowed: USD, EUR, GBP, CAD, AUD, JPY)',
@@ -115,7 +109,7 @@ export const GET: RequestHandler = async ({ url }) => {
 
 	let maxStops: number | undefined;
 	if (maxStopsParam !== null) {
-		if (!/^\d$/.test(maxStopsParam) || !isAllowedMaxStops(Number(maxStopsParam))) {
+		if (!ALLOWED_MAX_STOPS.has(maxStopsParam)) {
 			return apiError('INVALID_PARAMETER', 'Invalid maxStops (allowed: 0, 1, 2)', 400);
 		}
 		maxStops = Number(maxStopsParam);
@@ -127,14 +121,11 @@ export const GET: RequestHandler = async ({ url }) => {
 
 	// Build the Google Flights deep link (always available as fallback).
 	// maxStops is applied only to the deep link so the SQLite cache is not fragmented.
-	const fallbackUrl = googleFlightsUrl(
-		origin,
-		destination,
-		departDate,
-		returnDate,
-		currency,
-		maxStops
-	);
+	const tfs =
+		maxStops !== undefined
+			? encodeFlightSearch(origin, destination, departDate, returnDate, { maxStops })
+			: encodeFlightSearch(origin, destination, departDate, returnDate);
+	const fallbackUrl = buildFlightsUrl(tfs, currency);
 
 	// Optional round-trip booking link for return searches: origin is the comp airport
 	// and destination is the home airport, so swap them and pair outboundDepartDate → departDate.
@@ -170,24 +161,68 @@ export const GET: RequestHandler = async ({ url }) => {
 	const skipCache = url.searchParams.get('nocache') === '1';
 
 	const retSegment = returnDate ?? 'oneway';
-	const currSuffix = currencyKeySuffix(currency);
+	const currSuffix = currency === 'USD' ? '' : ':' + currency;
 	const keySuffix = isPairedReturn
 		? `rtret:${destination}:${origin}:${outboundDepartDate}:${departDate}:${serializeSegmentsParam(outboundSegments!)}${currSuffix}`
 		: `${origin}:${destination}:${departDate}:${retSegment}${currSuffix}`;
+
+	// Check positive cache
+	const cacheKey = `flights:${keySuffix}`;
+	if (!skipCache) {
+		const cached = getCache<FlightSearchResult>(cacheKey);
+		if (cached) {
+			return json({
+				...cached,
+				flights: enrichFlights(cached.flights),
+				fallbackUrl,
+				...rtExtra,
+				pricingMode
+			});
+		}
+	}
 
 	// Two separate negative-cache keys. emptyKey is the sticky "scrape said no
 	// inventory" signal that drives the client's no-inventory skip set; failKey
 	// is the transient "scrape errored" signal that surfaces as 503 so the
 	// client retries on refresh.
-	const { hit: cacheKey, empty: emptyKey, fail: failKey } = flightCacheKeys(keySuffix);
+	const emptyKey = `flights:empty:${keySuffix}`;
+	const failKey = `flights:fail:${keySuffix}`;
 
 	if (!skipCache) {
-		const getLinks = () => ({ fallbackUrl, ...rtExtra, pricingMode });
-		const cached = readCachedAnswer(keySuffix, getLinks, {
-			enrich: enrichFlights,
-			acceptStale: url.searchParams.get('stale') === '1'
-		});
-		if (cached) return json(cached.body, { status: cached.status });
+		if (getCache<boolean>(emptyKey)) {
+			return json({
+				flights: [],
+				fetchedAt: new Date().toISOString(),
+				fallbackUrl,
+				...rtExtra,
+				pricingMode
+			});
+		}
+		// Ahead of failKey, so a failed recheck doesn't replace the old answer.
+		if (url.searchParams.get('stale') === '1') {
+			const old = getCacheEntry<boolean>(emptyKey, MAX_STALE.FLIGHTS_EMPTY);
+			if (old) {
+				return json({
+					flights: [],
+					fetchedAt: new Date(old.expiresAt - TTL.FLIGHTS_EMPTY).toISOString(),
+					stale: true,
+					fallbackUrl,
+					...rtExtra,
+					pricingMode
+				});
+			}
+		}
+		if (getCache<boolean>(failKey)) {
+			return apiError('SCRAPE_UNAVAILABLE', 'Flight data temporarily unavailable', 503, {
+				fallbackUrl,
+				...rtExtra,
+				pricingMode
+			});
+		}
+	}
+
+	if (url.searchParams.get('cached') === 'only') {
+		return apiError('NOT_CACHED', 'Not in the cache', 504);
 	}
 
 	try {

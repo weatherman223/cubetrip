@@ -142,7 +142,8 @@ function save(items: BookmarkedComp[]): void {
 }
 
 function createBookmarksStore() {
-	let state = $state<BookmarkedComp[]>(load());
+	// Raw, because every change replaces the array: proxies for each field only make saving slower.
+	let state = $state.raw<BookmarkedComp[]>(load());
 
 	return {
 		get all(): BookmarkedComp[] {

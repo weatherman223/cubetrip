@@ -88,7 +88,7 @@ export async function retryUnknownComps(
 					try {
 						const res = await untilAnswered(
 							() => fetch(`/api/wcif/${encodeURIComponent(id)}`, signal ? { signal } : undefined),
-							{ signal, patient: true }
+							signal
 						);
 						if (!res.ok) {
 							if (res.status === 429) {

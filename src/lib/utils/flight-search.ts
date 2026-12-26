@@ -123,7 +123,7 @@ export interface FlightSearchOptions {
 	 * wait their turn instead of being searched without a schedule or status.
 	 */
 	detailsPending?: () => boolean;
-	/** Wait out a long connection loss instead of giving up soon. For work nobody is watching. */
+	/** Wait for a lost connection to come back instead of failing. */
 	patient?: boolean;
 }
 
@@ -267,16 +267,14 @@ async function fetchFlightsApi(
 			return { ok: false, aborted: true, fallbackUrl: null };
 		}
 		try {
-			const { res, data } = await untilAnswered(
-				async () => {
-					// Low priority: browsers allow ~6 connections per host, and slow flight
-					// lookups would otherwise hold up the quick WCIF requests behind them.
-					const res = await fetch(url, { signal, priority: 'low' });
-					// Read here so that a connection lost halfway through is retried too.
-					return { res, data: res.ok ? ((await res.json()) as FlightApiResponse) : null };
-				},
-				{ signal, patient }
-			);
+			const request = async () => {
+				// Low priority: browsers allow ~6 connections per host, and slow flight
+				// lookups would otherwise hold up the quick WCIF requests behind them.
+				const res = await fetch(url, { signal, priority: 'low' });
+				// Read here so that a connection lost halfway through is retried too.
+				return { res, data: res.ok ? ((await res.json()) as FlightApiResponse) : null };
+			};
+			const { res, data } = await (patient ? untilAnswered(request, signal) : request());
 			if (res.status === 429 && attempt < MAX_429_RETRIES) {
 				const delayMs = parseRetryAfterMs(res.headers);
 				const slept = await abortableSleep(delayMs, signal);
@@ -929,8 +927,7 @@ export async function retryFailedAirportsForComp(
 		currency,
 		maxStops: options?.maxStops,
 		activeEvents,
-		arrivalBufferMinutes: options?.arrivalBufferMinutes,
-		patient: options?.patient
+		arrivalBufferMinutes: options?.arrivalBufferMinutes
 	};
 
 	const recoveredItineraries: AirportFlight[] = [];

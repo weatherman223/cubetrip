@@ -1,113 +1,90 @@
-/** Someone is watching a spinner: give up soon. */
-const SHORT_LIMIT_MS = 10_000;
 /**
- * A search running on its own: waiting costs one tiny failed request every few seconds,
- * while giving up fails every route that is left and re-checking those takes hours.
+ * How long our server may stay silent while the browser has a network. Restarts are over long
+ * before this. There is no limit while the browser itself says it is offline.
  */
-const PATIENT_LIMIT_MS = 30 * 60_000;
+const SERVER_DOWN_MS = 5 * 60_000;
 const MAX_DELAY_MS = 5000;
-/** Failures further apart than this are separate outages, e.g. before and after the laptop slept. */
-const SAME_OUTAGE_MS = 5 * 60_000;
-/** The server answered this many checks while a request kept failing: it isn't the connection. */
-const MAX_ANSWERED_CHECKS = 3;
+/** Every repeat follows an answered check, so a request that fails this often is itself bad. */
+const MAX_TRIES = 10;
 
-/** `lost` is true while a request is waiting for the connection, so the page can say so. */
+/** `lost` is true while a search waits for the connection, so the page can say so. */
 export const connection = $state({ lost: false });
 
-// Shared by all requests, so they give up together instead of each waiting out its own limit.
-let lostSince: number | null = null;
-let lastFailureAt = 0;
+// One outage is shared by every waiting request, so a single check finds out when it is over.
+let outage: Promise<boolean> | null = null;
 let waiting = 0;
-let check: Promise<boolean> | null = null;
+let serverDown = false;
 
-function connectionWorks() {
-	lostSince = null;
-	connection.lost = false;
-}
-
-/**
- * Whether our server answers anything at all. Other requests can't tell us: when every search
- * worker is stuck on a request that always fails, nobody else is being answered, exactly as in
- * a real drop. Shared, so many waiting requests send a single check.
- */
-function serverAnswers(): Promise<boolean> {
-	check ??= fetch('/api/health', { cache: 'no-store' })
-		.then(
-			() => {
-				connectionWorks();
-				return true;
-			},
-			() => false
-		)
-		.finally(() => (check = null));
-	return check;
-}
-
-/** Resolves true after `ms` or when the browser reports it is back online, false on abort. */
-function waitForConnection(ms: number, signal?: AbortSignal): Promise<boolean> {
-	return new Promise<boolean>((resolve) => {
-		const finish = (ok: boolean) => {
+/** Resolves after `ms`, or earlier when the browser reports it is back online. */
+function pause(ms: number): Promise<false> {
+	return new Promise((resolve) => {
+		const done = () => {
 			clearTimeout(timer);
-			signal?.removeEventListener('abort', onAbort);
-			if (typeof window !== 'undefined') window.removeEventListener('online', onOnline);
-			resolve(ok);
+			window.removeEventListener('online', done);
+			resolve(false);
 		};
-		const onAbort = () => finish(false);
-		const onOnline = () => finish(true);
-		const timer = setTimeout(onOnline, ms);
-		signal?.addEventListener('abort', onAbort, { once: true });
-		if (typeof window !== 'undefined') window.addEventListener('online', onOnline);
+		const timer = setTimeout(done, ms);
+		window.addEventListener('online', done);
 	});
 }
 
+/** Check until our server answers. Resolves false once it has been silent for too long. */
+async function waitForServer(): Promise<boolean> {
+	let msLeft = SERVER_DOWN_MS;
+	for (let delay = 1000; waiting > 0; delay = Math.min(delay * 2, MAX_DELAY_MS)) {
+		// `online` alone is not enough: it never fires when it was the server that went away.
+		const nextCheck = pause(delay);
+		const check = new AbortController();
+		const answered = await Promise.race([
+			fetch('/api/health', { cache: 'no-store', signal: check.signal }).then(
+				(res) => res.ok || nextCheck,
+				() => nextCheck
+			),
+			nextCheck
+		]);
+		check.abort(); // it may be hanging, and nobody reads the answer
+		if (answered) return true;
+		connection.lost = true;
+		if (navigator.onLine !== false) msLeft -= delay;
+		if (msLeft <= 0) {
+			serverDown = true;
+			return false;
+		}
+	}
+	return false;
+}
+
 /**
- * Send a request, and send it again while it gets no answer at all because the browser is
- * offline or our server is restarting. Any HTTP status is an answer and is returned as usual.
- * Throws the original error when aborted or when the connection stays away for too long.
- *
- * The timer is needed besides the `online` event because that event never fires when it was
- * the server that went away. Everyone resumes at once: only the requests that were already
- * running can be waiting, and the server's own queues still space out what reaches Google and WCA.
+ * Send a request, and send it again when it got no answer at all because the browser was
+ * offline or our server was restarting. Any HTTP status is an answer and is returned as usual.
+ * Throws the original error when cancelled or when the request can't be answered.
  */
 export async function untilAnswered<T>(
 	request: () => Promise<T>,
-	{ signal, patient = false }: { signal?: AbortSignal; patient?: boolean } = {}
+	signal?: AbortSignal
 ): Promise<T> {
-	let failures = 0;
-	let answeredChecks = 0;
-	try {
-		for (;;) {
-			const sentAt = Date.now();
-			try {
-				const result = await request();
-				// A late answer to something sent before the drop doesn't mean it is over.
-				if (sentAt >= lastFailureAt) connectionWorks();
-				return result;
-			} catch (err) {
-				const name = err instanceof Error ? err.name : '';
-				// A SyntaxError is an answer that isn't valid JSON.
-				if (signal?.aborted || name === 'AbortError' || name === 'SyntaxError') throw err;
+	for (let tries = 1; ; tries++) {
+		try {
+			const result = await request();
+			serverDown = false;
+			return result;
+		} catch (err) {
+			const name = err instanceof Error ? err.name : '';
+			// A SyntaxError is an answer that isn't valid JSON.
+			if (signal?.aborted || name === 'AbortError' || name === 'SyntaxError') throw err;
+			if (serverDown || tries === MAX_TRIES) throw err;
 
-				const now = Date.now();
-				if (lostSince === null || now - lastFailureAt > SAME_OUTAGE_MS) lostSince = now;
-				lastFailureAt = now;
-
-				const msLeft = lostSince + (patient ? PATIENT_LIMIT_MS : SHORT_LIMIT_MS) - now;
-				if (msLeft <= 0 || answeredChecks >= MAX_ANSWERED_CHECKS) throw err;
-
-				if (failures === 0) waiting++;
-				// Not after the first failure: most of those are answered on the next try.
-				else void serverAnswers().then((ok) => ok && answeredChecks++);
-				if (answeredChecks === 0) connection.lost = true;
-				const delay = Math.min(msLeft, MAX_DELAY_MS, 1000 * 2 ** failures++);
-				if (!(await waitForConnection(delay, signal))) {
-					// Cancelled: whatever starts next gets its full waiting time.
-					lostSince = null;
-					throw err;
-				}
-			}
+			waiting++;
+			outage ??= waitForServer().finally(() => {
+				outage = null;
+				connection.lost = false;
+			});
+			const aborted = new Promise<false>((resolve) =>
+				signal?.addEventListener('abort', () => resolve(false), { once: true })
+			);
+			const reachable = await Promise.race([outage, aborted]);
+			waiting--;
+			if (!reachable) throw err;
 		}
-	} finally {
-		if (failures > 0 && --waiting === 0) connection.lost = false;
 	}
 }

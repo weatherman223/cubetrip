@@ -1032,9 +1032,7 @@
 				arrivalBufferMinutes: prefs.arrivalBufferMinutes,
 				departureBufferMinutes: prefs.departureBufferMinutes,
 				probes,
-				signal,
-				// RETRY ALL runs on its own and can be stopped; a single card has someone waiting.
-				patient: Boolean(signal)
+				signal
 			});
 			if (signal?.aborted) {
 				setRefreshStatus(compId, null);
@@ -1645,8 +1643,8 @@
 							class="inline-flex items-center gap-1.5 rounded-lg border border-airline-amber/50 bg-airline-amber/15 px-3 py-1.5 font-mono text-[10px] font-semibold tracking-wider text-airline-amber uppercase"
 						>
 							<span class="inline-block animate-spin">↻</span>
-							{connection.lost ? 'PAUSED, CONNECTION LOST' : 'RETRYING FAILED FLIGHTS'} ({retryAllProgress?.done ??
-								0}/{retryAllProgress?.total ?? 0})...
+							RETRYING FAILED FLIGHTS ({retryAllProgress?.done ?? 0}/{retryAllProgress?.total ??
+								0})...
 						</span>
 						<button
 							type="button"

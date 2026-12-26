@@ -352,6 +352,15 @@ describe('retryUnknownComps', () => {
 		const makeComps = (n: number) =>
 			Array.from({ length: n }, (_, i) => makeEnrichedCompetition({ id: `Drop${i}`, wcif: null }));
 
+		beforeEach(() => vi.stubGlobal('window', new EventTarget()));
+
+		afterEach(async () => {
+			// The outage is shared by all requests: let it end before the next test.
+			vi.mocked(fetch).mockImplementation(() => mockFetchOk(makeWCIF()));
+			await vi.advanceTimersByTimeAsync(5000);
+			await retryUnknownComps(makeComps(1), vi.fn());
+		});
+
 		it('waits out a one-minute drop and loads every competition', async () => {
 			const comps = makeComps(20);
 			const wcifData = makeWCIF();
@@ -375,14 +384,14 @@ describe('retryUnknownComps', () => {
 			expect(rateLimited).not.toHaveBeenCalledWith(true);
 		});
 
-		it('gives up after 30 minutes', async () => {
+		it('gives up on a server that stays silent for 5 minutes', async () => {
 			const done = vi.fn();
 			vi.mocked(fetch).mockImplementation(lost);
 			void retryUnknownComps(makeComps(1), vi.fn()).then(done);
 
-			await vi.advanceTimersByTimeAsync(30 * 60_000 - 1);
+			await vi.advanceTimersByTimeAsync(4 * 60_000);
 			expect(done).not.toHaveBeenCalled();
-			await vi.advanceTimersByTimeAsync(5000);
+			await vi.advanceTimersByTimeAsync(2 * 60_000);
 			expect(done).toHaveBeenCalled();
 		});
 
@@ -396,8 +405,9 @@ describe('retryUnknownComps', () => {
 			controller.abort();
 			await vi.advanceTimersByTimeAsync(0);
 			expect(done).toHaveBeenCalled();
-			expect(fetch).toHaveBeenCalledTimes(6);
-			expect(vi.getTimerCount()).toBe(0);
+			await vi.advanceTimersByTimeAsync(60_000);
+			// The 6 that were running and one check whether the server answers.
+			expect(fetch).toHaveBeenCalledTimes(7);
 		});
 	});
 

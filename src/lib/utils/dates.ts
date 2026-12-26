@@ -28,6 +28,11 @@ function getVenueFormatter(timeZone: string): Intl.DateTimeFormat {
 	return formatter;
 }
 
+// Changing a filter compares every flight against the same schedule times again.
+// A 90-day search has about 2,000 of them, so the limit only stops endless growth.
+const MAX_VENUE_TIMES = 10_000;
+const venueTimes = new Map<string, string>();
+
 /**
  * Convert a UTC instant (ISO string, e.g. WCIF's "2026-08-15T14:00:00Z") into
  * the given IANA timezone's wall-clock time as a naive "YYYY-MM-DDTHH:MM:SS"
@@ -36,6 +41,17 @@ function getVenueFormatter(timeZone: string): Intl.DateTimeFormat {
  * Returns the input unchanged if the timezone or instant is invalid.
  */
 export function utcToVenueLocal(isoUtc: string, timeZone: string): string {
+	const key = `${timeZone}|${isoUtc}`;
+	let local = venueTimes.get(key);
+	if (local === undefined) {
+		local = convertToVenueLocal(isoUtc, timeZone);
+		if (venueTimes.size >= MAX_VENUE_TIMES) venueTimes.clear();
+		venueTimes.set(key, local);
+	}
+	return local;
+}
+
+function convertToVenueLocal(isoUtc: string, timeZone: string): string {
 	try {
 		const parts = getVenueFormatter(timeZone).formatToParts(new Date(isoUtc));
 		const get = (type: Intl.DateTimeFormatPartTypes) =>

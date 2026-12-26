@@ -13,6 +13,7 @@
 		shiftDate,
 		type RouteEvent
 	} from '$lib/utils/flight-search';
+	import { rememberedFlightSelection } from '$lib/utils/flight-selection-memo';
 	import { findNearestAirports } from '$lib/utils/airport-lookup';
 	import { formatMoney } from '$lib/utils/currency';
 	import { enrichWCIF } from '$lib/utils/enrich-wcif';
@@ -329,7 +330,7 @@
 			if (!flightData) continue;
 			map.set(
 				comp.id,
-				selectFilteredFlight(flightData, comp, {
+				rememberedFlightSelection(flightData, comp, {
 					maxPrice: prefs.maxPrice,
 					maxStops: prefs.maxStops,
 					activeEvents: activeEventsByComp.get(comp.id),

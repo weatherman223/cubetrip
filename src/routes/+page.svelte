@@ -41,6 +41,7 @@
 	import { bookmarks, type BookmarkedComp } from '$lib/stores/bookmarks.svelte';
 	import { haversine, haversineMiles } from '$lib/utils/distance';
 	import { applyLocationFilters } from '$lib/utils/competition-filters';
+	import { trackFlightRuns } from '$lib/utils/flight-runs';
 	import { untrack } from 'svelte';
 	import { SvelteSet, SvelteMap } from 'svelte/reactivity';
 
@@ -437,8 +438,7 @@
 		const controller = new AbortController();
 		flightAbortController = controller;
 		const gen = ++flightGeneration;
-		// Everything at first, then what the event filter still hides when a search ends
-		let unsearched = untrack(() => locationFilteredCompetitions);
+		const runs = trackFlightRuns(untrack(() => locationFilteredCompetitions));
 
 		const search = () => {
 			const prefs = preferences.current;
@@ -450,7 +450,7 @@
 					activeEventsKey: [...(activeEventsByComp.get(c.id) ?? [])].sort().join(','),
 					leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
 				});
-			for (const c of unsearched) {
+			for (const c of runs.unsearched) {
 				noteSchedule(c);
 				dirtyComps.delete(c.id);
 			}
@@ -471,7 +471,7 @@
 			routeEvents = [];
 			const homeAirports = [homeAirport, ...prefs.additionalHomeAirports.map((a) => a.iata)];
 			fetchFlightsForCompetitions(
-				unsearched,
+				runs.unsearched,
 				homeAirports,
 				distances,
 				prefs.driveableRadius,
@@ -515,8 +515,7 @@
 				}
 			).then((found) => {
 				if (gen === flightGeneration) {
-					// Whatever is in scope was searched, or skipped because it's closed.
-					unsearched = unsearched.filter((c) => !found.has(c.id) && !flightScope.has(c.id));
+					runs.finish(found, flightScope);
 					flightsLoading = false;
 					frozenCostOrder = null;
 					flightDayProgress.clear();
@@ -526,12 +525,9 @@
 		};
 		untrack(search);
 		searchNewlyShown = () => {
-			if (flightsLoading || !unsearched.some((c) => flightScope.has(c.id))) return;
-			// Like every new search, this gives failed lookups another try, so stop "Retry all".
+			if (!runs.startNext(flightScope, flights)) return;
+			// The new run retries failed lookups itself
 			retryAllAbortController?.abort();
-			unsearched = locationFilteredCompetitions.filter(
-				(c) => unsearched.includes(c) || flights.get(c.id)?.failedAirports?.length
-			);
 			search();
 		};
 

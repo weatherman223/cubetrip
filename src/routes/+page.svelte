@@ -14,6 +14,7 @@
 		type RouteEvent
 	} from '$lib/utils/flight-search';
 	import { findNearestAirports } from '$lib/utils/airport-lookup';
+	import { compareCosts, countChangedCosts } from '$lib/utils/cost-order';
 	import { formatMoney } from '$lib/utils/currency';
 	import { enrichWCIF } from '$lib/utils/enrich-wcif';
 	import DateRangePicker from '$lib/components/DateRangePicker.svelte';
@@ -135,6 +136,8 @@
 	const FEED_BUFFER = 60;
 	let routeEvents = $state<Array<{ id: number; event: RouteEvent }>>([]);
 	let routeEventCounter = 0;
+	// Costs that COST sorts by while fares load, so that cards don't move under the visitor.
+	// Updated only when they ask for it.
 	let frozenCostOrder = $state<Map<string, number> | null>(null);
 	let dataFetchedAt: string | null = $state(null);
 	let refreshStatuses = new SvelteMap<string, 'wcif' | 'flights' | 'done' | 'partial' | 'error'>();
@@ -405,6 +408,10 @@
 		return filteredFlights.get(comp.id)?.primary?.flight.price ?? Infinity;
 	}
 
+	function getTravelCosts(): Map<string, number> {
+		return new Map(locationFilteredCompetitions.map((c) => [c.id, getTravelCost(c)]));
+	}
+
 	// Fetch flights for non-driveable competitions
 	let searchGeneration = $state(0);
 	let flightGeneration = 0;
@@ -449,14 +456,7 @@
 				dirtyComps.delete(c.id);
 			}
 
-			// Snapshot current cost-sort order before loading begins
-			if (sortBy === 'cost') {
-				// eslint-disable-next-line svelte/prefer-svelte-reactivity -- built fully, assigned once, never mutated after
-				const order = new Map<string, number>();
-				const sorted = [...searchPool].sort((a, b) => getTravelCost(a) - getTravelCost(b));
-				sorted.forEach((c, i) => order.set(c.id, i));
-				frozenCostOrder = order;
-			}
+			if (sortBy === 'cost') frozenCostOrder = getTravelCosts();
 
 			flightsLoading = true;
 			flightDayProgress.clear();
@@ -658,14 +658,10 @@
 		result = [...result].sort((a, b) => {
 			switch (sortBy) {
 				case 'cost': {
-					if (frozenCostOrder) {
-						return (
-							(frozenCostOrder.get(a.id) ?? Infinity) - (frozenCostOrder.get(b.id) ?? Infinity)
-						);
-					}
-					const costA = getTravelCost(a);
-					const costB = getTravelCost(b);
-					return costA - costB;
+					const costOf = frozenCostOrder
+						? (c: EnrichedCompetition) => frozenCostOrder?.get(c.id) ?? Infinity
+						: getTravelCost;
+					return compareCosts(costOf(a), costOf(b));
 				}
 				case 'distance': {
 					const da = distances.get(a.id) ?? Infinity;
@@ -689,6 +685,17 @@
 	const waitlistCount = $derived(
 		locationFilteredCompetitions.filter((c) => c.wcif?.registrationStatus === 'waitlist').length
 	);
+
+	/** Prices that arrived or changed since the cards were last put in order. */
+	const newPriceCount = $derived(
+		frozenCostOrder ? countChangedCosts(frozenCostOrder, filteredCompetitions, getTravelCost) : null
+	);
+
+	function setSort(sort: typeof sortBy) {
+		sortBy = sort;
+		// Choosing COST, also when it was chosen already, puts the prices so far in order.
+		if (sort === 'cost' && frozenCostOrder) frozenCostOrder = getTravelCosts();
+	}
 
 	// Filter-aware empty-state copy: when the search DID find competitions but
 	// the user's own filters hid every one, say so — the default StatusMessage
@@ -1592,8 +1599,9 @@
 			<div class="flex flex-wrap items-center justify-between gap-2">
 				<SortControl
 					currentSort={sortBy}
-					onSort={(s) => (sortBy = s as typeof sortBy)}
+					onSort={(s) => setSort(s as typeof sortBy)}
 					{flightsLoading}
+					{newPriceCount}
 				/>
 
 				<div

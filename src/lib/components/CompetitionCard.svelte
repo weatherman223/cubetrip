@@ -6,6 +6,7 @@
 	import { EVENT_NAMES } from '$lib/utils/events';
 	import { getRegistrationStatus } from '$lib/utils/enrich-wcif';
 	import { getStatusTailwind } from '$lib/utils/status-display';
+	import { trackOnScreen } from '$lib/utils/on-screen';
 	import EventIcon from './EventIcon.svelte';
 
 	let {
@@ -154,6 +155,7 @@
 {/snippet}
 
 <article
+	use:trackOnScreen={competition.id}
 	class="group relative overflow-hidden rounded-xl shadow-lg transition-all duration-300 hover:shadow-xl {isDriveable
 		? 'ring-2 ring-airline-open/40'
 		: ''}"

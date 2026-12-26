@@ -32,6 +32,7 @@
 		flights = new Map(),
 		firstPrices = new Map(),
 		flightsLoading = false,
+		statusesLoading = false,
 		flightDayProgress = new Map(),
 		dataFetchedAt = null,
 		onRefresh = null,
@@ -63,6 +64,7 @@
 		/** Real fares to show until a competition has a result of its own. */
 		firstPrices?: Map<string, FlightResult>;
 		flightsLoading?: boolean;
+		statusesLoading?: boolean;
 		flightDayProgress?: Map<string, { daysCompleted: number; totalDays: number }>;
 		dataFetchedAt?: string | null;
 		onRefresh?: ((compId: string) => void) | null;
@@ -138,6 +140,7 @@
 				{cheaperFromAltFlight}
 				flightFallbackUrl={primaryFlight?.fallbackUrl ?? flightData?.fallbackUrl ?? null}
 				flightLoading={flightsLoading && !isDriveable && !flightData}
+				statusLoading={statusesLoading}
 				flightDayProgress={dayProgress}
 				hasConflict={conflict}
 				nearestAirportIata={flightData?.nearestAirportIata ?? null}

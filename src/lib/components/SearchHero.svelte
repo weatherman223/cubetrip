@@ -559,6 +559,12 @@
 			var(--color-airline-amber) 10%,
 			transparent 20%
 		);
-		animation: radar 8s linear infinite;
+		/* One turn, then hold the last frame: without `forwards` the sweep would jump,
+		   because its resting place differs from where the keyframes put it. */
+		animation: radar 8s ease-out forwards;
+	}
+	/* The background dots stop with the sweep, so an idle page draws nothing. */
+	.hero-container .animate-pulse {
+		animation-iteration-count: 3;
 	}
 </style>

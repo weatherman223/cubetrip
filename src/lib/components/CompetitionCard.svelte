@@ -21,6 +21,7 @@
 		cheaperFromAltFlight = null,
 		flightFallbackUrl = null,
 		flightLoading = false,
+		statusLoading = false,
 		flightDayProgress = null,
 		hasConflict = false,
 		nearestAirportIata = null,
@@ -54,6 +55,7 @@
 		cheaperFromAltFlight?: FlightResult | null;
 		flightFallbackUrl?: string | null;
 		flightLoading?: boolean;
+		statusLoading?: boolean;
 		flightDayProgress?: { daysCompleted: number; totalDays: number } | null;
 		hasConflict?: boolean;
 		nearestAirportIata?: string | null;
@@ -123,6 +125,11 @@
 		Boolean(nearestAirportIata && failedDestinations.includes(nearestAirportIata))
 	);
 	const isRefreshing = $derived(refreshStatus === 'wcif' || refreshStatus === 'flights');
+	// Pulse only while a missing status is really on its way: one endless animation
+	// is enough to keep an idle tab drawing every frame.
+	const isStatusPending = $derived(
+		competition.wcif === null && !isCancelled && (statusLoading || refreshStatus === 'wcif')
+	);
 
 	function isEventExcluded(eventId: string): boolean {
 		if (excludedEvents.includes(eventId)) return true;
@@ -173,7 +180,10 @@
 				</div>
 				<!-- Status + bookmark + refresh -->
 				<div class="mt-1 flex items-center gap-2">
-					<span class="status-dot inline-block h-2 w-2 rounded-full {statusConfig.dot}"></span>
+					<span
+						class="status-dot inline-block h-2 w-2 rounded-full {statusConfig.dot}"
+						class:pending={isStatusPending}
+					></span>
 					<span class="font-mono text-[9px] tracking-wider text-slate-400"
 						>{statusConfig.label}</span
 					>
@@ -618,7 +628,7 @@
 			opacity: 0.4;
 		}
 	}
-	.status-dot {
+	.status-dot.pending {
 		animation: pulse-dot 2s ease-in-out infinite;
 	}
 	.fare-dot {

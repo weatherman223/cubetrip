@@ -39,6 +39,8 @@ export interface CompFlightData {
 	itineraries?: AirportFlight[];
 	/** Of all fares found: the latest arrival that counted as in time, and the earliest as late */
 	decidingArrivals?: { inTime?: string; late?: string };
+	/** Every route and departure day with flights, also those left out of `itineraries` */
+	servedRoutes?: string[];
 	returnDateUsed?: string;
 	returnItineraries?: FlightResult[];
 	returnRoute?: { origin: string; destination: string } | null;

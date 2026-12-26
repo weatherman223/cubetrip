@@ -176,15 +176,13 @@ export interface FlightSearchOptions {
 	 * that competition ends. Not a result: it can be higher or lower than the final price.
 	 */
 	onFirstPrice?: (compId: string, fare: AirportFlight) => void;
-	/** Accept expired "no flights" answers. Called with the URL that asks for a fresh one. */
-	onStale?: (freshUrl: string) => void;
-	/** Every competition has been searched. Only checking expired answers again is left. */
-	onRecheck?: () => void;
 	/**
 	 * Read at every pick, so a filter can change while the search runs. Competitions it
 	 * rejects are left alone, and the search ends once no other ones remain.
 	 */
 	isWanted?: (comp: EnrichedCompetition) => boolean;
+	/** Accept expired "no flights" answers. Called with a competition's ID when it used one. */
+	onStale?: (compId: string) => void;
 }
 
 /**
@@ -427,14 +425,16 @@ export async function fetchFlightForAirport(
 		activeEvents?: string[];
 		arrivalBufferMinutes?: number;
 		patient?: boolean;
-		onStale?: FlightSearchOptions['onStale'];
+		onStale?: () => void;
 	}
 ): Promise<FetchFlightResult> {
 	if (signal?.aborted) {
 		return { kind: 'error', fallbackUrl: null };
 	}
 	const route = flightRouteKey(homeAirport, destIata, departDate, returnDate);
-	const cached = skipCache ? undefined : options?.cachedFlights?.get(route);
+	const answer = skipCache ? undefined : options?.cachedFlights?.get(route);
+	// The batch holds expired answers too. Without onStale, look those up.
+	const cached = answer?.body.stale && !options?.onStale ? undefined : answer;
 	const emit = (e: Omit<RouteEvent, 'compId' | 'compName'>) => {
 		if (!onRouteEvent || !ctx || cached) return;
 		onRouteEvent({ ...e, compId: ctx.compId, compName: ctx.compName });
@@ -462,7 +462,7 @@ export async function fetchFlightForAirport(
 	}
 
 	const { data } = outcome;
-	if (data.stale) options?.onStale?.(url.replace('&stale=1', ''));
+	if (data.stale) options?.onStale?.();
 	if (data.flights.length === 0) {
 		emit({ kind: 'empty', origin: homeAirport, destination: destIata, daysBefore });
 		return { kind: 'empty', fallbackUrl: data.fallbackUrl ?? null };
@@ -582,7 +582,7 @@ async function searchSingleDay(
 		activeEvents?: string[];
 		arrivalBufferMinutes?: number;
 		patient?: boolean;
-		onStale?: FlightSearchOptions['onStale'];
+		onStale?: () => void;
 	}
 ): Promise<{
 	dayResult: DayResult | null;
@@ -743,6 +743,7 @@ export async function searchFlightsForComp(
 		activeEvents,
 		arrivalBufferMinutes: options?.arrivalBufferMinutes
 	};
+	const onStale = options?.onStale;
 	const daySearchOptions = {
 		cachedFlights: options?.cachedFlights,
 		currency,
@@ -750,7 +751,7 @@ export async function searchFlightsForComp(
 		activeEvents,
 		arrivalBufferMinutes: options?.arrivalBufferMinutes,
 		patient: options?.patient,
-		onStale: options?.onStale
+		onStale: onStale && (() => onStale(comp.id))
 	};
 
 	// Per-origin config. Each origin gets its own allNearby (excluding itself so
@@ -998,8 +999,10 @@ export async function searchFlightsForComp(
 			.sort((a, b) => a.flight.price - b.flight.price)[0] ?? null;
 
 	const succeededRoutes = new Set<string>();
-	for (const item of deduped.values()) {
-		succeededRoutes.add(`${item.flight.origin}:${item.flight.destination}`);
+	const servedRoutes = new Set<string>();
+	for (const { flight, daysBefore } of deduped.values()) {
+		succeededRoutes.add(`${flight.origin}:${flight.destination}`);
+		servedRoutes.add(`${flight.origin}:${flight.destination}:${daysBefore}`);
 	}
 	const failedAirports = buildFailedAirports(succeededRoutes);
 
@@ -1014,6 +1017,7 @@ export async function searchFlightsForComp(
 			isFlightLate({ arrivalTime }, { start_date, wcif }, undefined, lateOptions)
 		),
 		itineraries,
+		servedRoutes: [...servedRoutes],
 		returnDateUsed: returnDate,
 		currency
 	};
@@ -1684,8 +1688,7 @@ export async function fetchFlightsForCompetitions(
 
 	/** The competition to look up a first price for, or null if a full search should go first. */
 	const takeForFirstPrice = (): EnrichedCompetition | null => {
-		// What the filter shows by the time of the rechecks is up to the next search.
-		if (rechecking || lookupsTakeTime === false) return null;
+		if (lookupsTakeTime === false) return null;
 		const maxMisses = firstPricesWork ? MAX_FIRST_PRICE_MISSES : MAX_FIRST_PRICE_MISSES_AT_START;
 		if (firstPriceMisses + firstPricesInFlight >= maxMisses) return null;
 		const rank = options?.getRank?.();
@@ -1745,15 +1748,9 @@ export async function fetchFlightsForCompetitions(
 		if (fare && !newFlights.get(comp.id)?.primary) options?.onFirstPrice?.(comp.id, fare);
 	};
 
-	// Competitions with expired answers to check again, after all the others.
-	const rechecks: EnrichedCompetition[] = [];
-	const staleUrls = new Map<string, string[]>();
-	let rechecking = false;
+	const isReady = (c: EnrichedCompetition) => c.wcif !== null && !(c.wcif.staleFrom && isClosed(c));
 
-	const isReady = (c: EnrichedCompetition) => c.wcif !== null && !(rechecking && c.wcif.staleFrom);
-
-	// Everything searched is checked again, whatever the filter shows by then.
-	const isWanted = (c: EnrichedCompetition) => rechecking || (options?.isWanted?.(c) ?? true);
+	const isWanted = (c: EnrichedCompetition) => options?.isWanted?.(c) ?? true;
 	let searching = 0;
 
 	const takeNext = async (bucket: EnrichedCompetition[]): Promise<EnrichedCompetition | null> => {
@@ -1798,43 +1795,14 @@ export async function fetchFlightsForCompetitions(
 				continue;
 			}
 			const [comp] = bucket.splice(idx, 1);
-			if (isClosed(comp) && (bucket === priority || skipClosed)) {
+			if (bucket === priority && isClosed(comp)) {
 				if (!skipClosed) deferred.push(comp);
-				// It may have reopened since these details were read.
-				else if (bucket === priority && comp.wcif?.staleFrom) rechecks.push(comp);
 				continue;
 			}
 			searching++;
 			return comp;
 		}
 		return null;
-	};
-
-	const recheck = async (comp: EnrichedCompetition) => {
-		// Not searched yet if old details said it was closed.
-		let hasNews = !newFlights.has(comp.id);
-		for (const url of staleUrls.get(comp.id) ?? []) {
-			const outcome = await fetchFlightsApi(url, signal, true);
-			hasNews = outcome.ok && outcome.data.flights.length > 0;
-			if (hasNews) break;
-		}
-		// While no route has flights, or none can be checked, the old answer stands.
-		if (!hasNews || signal?.aborted) return;
-		const result = await searchFlightsForComp(
-			comp,
-			homeAirports,
-			maxDaysBeforeComp,
-			false,
-			undefined,
-			undefined,
-			signal,
-			// The batch was asked for before the checks, so it can still hold the old answers.
-			{ ...options, patient: true, cachedFlights: undefined }
-		);
-		if (signal?.aborted) return;
-		newFlights.set(comp.id, result);
-		// Only this one: the others may have return flights or retries added since.
-		onUpdate(new Map([[comp.id, result]]));
 	};
 
 	const runPhase = async (bucket: EnrichedCompetition[]) => {
@@ -1846,12 +1814,7 @@ export async function fetchFlightsForCompetitions(
 				const { id } = comp;
 				const startedAt = Date.now();
 				let noAnswer = false;
-				const stale: string[] = [];
 				try {
-					if (rechecking) {
-						await recheck(comp);
-						continue;
-					}
 					const result = await searchFlightsForComp(
 						comp,
 						homeAirports,
@@ -1863,16 +1826,13 @@ export async function fetchFlightsForCompetitions(
 							onRouteEvent?.(e);
 						},
 						signal,
-						{ ...options, patient: true, onStale: (url) => stale.push(url) }
+						{ ...options, patient: true }
 					);
 					if (signal?.aborted) return;
 					if (lookedUp.has(id)) lookupsTakeTime = Date.now() - startedAt >= CACHED_SEARCH_MS;
 					if (noAnswer && !retryAt.has(id)) {
 						retryAt.set(id, Date.now() + NO_ANSWER_RETRY_MS);
 						bucket.push(comp);
-					} else if (stale.length > 0) {
-						staleUrls.set(id, stale);
-						rechecks.push(comp);
 					}
 					// A second try that also got no answer must not wipe out fares from the first.
 					if (result.primary || !newFlights.get(id)?.primary) newFlights.set(id, result);
@@ -1893,11 +1853,6 @@ export async function fetchFlightsForCompetitions(
 		await runPhase(deferred);
 		await drawing;
 	} while (!signal?.aborted && [...priority, ...deferred].some(isWanted));
-	if (signal?.aborted || rechecks.length === 0) return newFlights;
-
-	options?.onRecheck?.();
-	rechecking = true;
-	await runPhase(rechecks);
 
 	return newFlights;
 }

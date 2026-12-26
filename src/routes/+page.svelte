@@ -5,7 +5,6 @@
 	import { retryUnknownComps } from '$lib/utils/wcif-retry';
 	import { connection } from '$lib/utils/connection.svelte';
 	import {
-		fetchFlightsForCompetitions,
 		searchFlightsForComp,
 		retryFailedAirportsForComp,
 		resolveOutboundSegments,
@@ -15,6 +14,7 @@
 		type RouteEvent
 	} from '$lib/utils/flight-search';
 	import { rememberedFlightSelection } from '$lib/utils/flight-selection-memo';
+	import { searchFlightsTwice } from '$lib/utils/recheck-flights';
 	import { findNearestAirports } from '$lib/utils/airport-lookup';
 	import { formatMoney } from '$lib/utils/currency';
 	import { enrichWCIF, getRegistrationStatus } from '$lib/utils/enrich-wcif';
@@ -487,7 +487,11 @@
 			flightDayProgress.clear();
 			routeEvents = [];
 			const homeAirports = [homeAirport, ...prefs.additionalHomeAirports.map((a) => a.iata)];
-			fetchFlightsForCompetitions(
+			searchFlightsTwice(
+				() => {
+					finishLoading();
+					freezeCostOrder();
+				},
 				runs.unsearched,
 				homeAirports,
 				distances,
@@ -539,10 +543,6 @@
 					getRank: () => untrack(() => fareRank),
 					onFirstPrice: (compId, fare) => {
 						if (gen === flightGeneration) firstPrices.set(compId, fare.flight);
-					},
-					onRecheck: () => {
-						finishLoading();
-						freezeCostOrder();
 					}
 				}
 			).then(finishLoading);

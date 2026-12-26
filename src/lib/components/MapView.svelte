@@ -7,6 +7,7 @@
 	import type { Airport, CompFlightData } from '$lib/types';
 	import { formatMoney } from '$lib/utils/currency';
 	import { getStatusHex } from '$lib/utils/status-display';
+	import { onScreen } from '$lib/utils/on-screen';
 	import { browser } from '$app/environment';
 
 	const CLUSTER_RADIUS = 50;
@@ -126,6 +127,7 @@
 			markersLayer = undefined;
 			superclusterIndex = undefined;
 			lastBoundsKey = '';
+			onScreen.clear();
 		};
 	});
 
@@ -618,6 +620,12 @@
 		];
 		const zoom = Math.round(mapInstance.getZoom());
 		const visible = superclusterIndex.getClusters(bbox, zoom);
+
+		onScreen.clear();
+		// Past the last cluster zoom this gives every pin, also the ones inside a cluster
+		for (const feature of superclusterIndex.getClusters(bbox, CLUSTER_MAX_ZOOM + 1)) {
+			if (!isClusterFeature(feature)) onScreen.add(feature.properties.comp.id);
+		}
 
 		const nextKeys: Record<string, true> = Object.create(null);
 

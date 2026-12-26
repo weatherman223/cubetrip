@@ -5,6 +5,7 @@
 	import { formatMoney, formatMinorCurrency } from '$lib/utils/currency';
 	import { EVENT_NAMES } from '$lib/utils/events';
 	import { getStatusTailwind } from '$lib/utils/status-display';
+	import { trackOnScreen } from '$lib/utils/on-screen';
 	import EventIcon from './EventIcon.svelte';
 
 	let {
@@ -130,6 +131,7 @@
 </script>
 
 <article
+	use:trackOnScreen={competition.id}
 	class="group relative overflow-hidden rounded-xl shadow-lg transition-all duration-300 hover:shadow-xl {isDriveable
 		? 'ring-2 ring-airline-open/40'
 		: ''}"

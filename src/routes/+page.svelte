@@ -40,6 +40,8 @@
 	} from '$lib/stores/preferences.svelte';
 	import { bookmarks, type BookmarkedComp } from '$lib/stores/bookmarks.svelte';
 	import { haversine, haversineMiles } from '$lib/utils/distance';
+	import { onScreen } from '$lib/utils/on-screen';
+	import { rankByAttention } from '$lib/utils/screen-order';
 	import { applyLocationFilters } from '$lib/utils/competition-filters';
 	import { untrack } from 'svelte';
 	import { SvelteSet, SvelteMap } from 'svelte/reactivity';
@@ -694,11 +696,13 @@
 
 	// Fares load in the order the cards appear. Details do too, but hidden closed competitions
 	// keep their place there: only their details can say that they allow on-the-spot entries.
-	// Read untracked, so that re-sorting or filtering changes what loads next without
-	// restarting a search.
-	const rankOf = (comps: typeof competitions) => new Map(comps.map((c, i) => [c.id, i]));
-	const fareRank = $derived(rankOf(filteredCompetitions));
-	const detailsRank = $derived(rankOf(sortedCompetitions));
+	// Whatever the visitor opened or scrolled to goes ahead of that order. Read untracked, so
+	// that re-sorting, filtering or scrolling changes what loads next without restarting a
+	// search.
+	const fareRank = $derived(rankByAttention(filteredCompetitions, drawerCompId, onScreen));
+	const detailsRank = $derived(
+		rankByAttention(sortedCompetitions, drawerCompId, onScreen, fareRank)
+	);
 
 	const closedCount = $derived(
 		locationFilteredCompetitions.filter((c) => c.wcif?.registrationStatus === 'closed').length

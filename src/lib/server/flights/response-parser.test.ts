@@ -152,7 +152,29 @@ function buildDs1Html(extraStringValue = 'plain note'): string {
 	return `<html><body><script class="ds:1">AF_initDataCallback({key: 'ds:1', hash: '2', data:${json}, sideChannel: {}});</script></body></html>`;
 }
 
+/**
+ * Four fares cut from a real page for ORD and MDW to LAX, SNA, LGB, BUR and ONT, saved in
+ * December 2026. Only airports, dates, times, carriers and prices are kept.
+ */
+const COMBINED_PAYLOAD =
+	'[null,null,[[[[null,["Southwest"],[[null,null,null,"MDW",null,null,"LAX",null,[10,15],null,[12,45],270,null,null,null,null,null,null,null,null,[2027,1,22],[2027,1,22],["WN","4585",null,"Southwest"]]]],[[null,271]]]]],[[[[null,["Frontier"],[[null,null,null,"ORD",null,null,"DEN",null,[6],null,[7,53],173,null,null,null,null,null,null,null,null,[2027,1,22],[2027,1,22],["F9","3171",null,"Frontier"]],[null,null,null,"DEN",null,null,"LAX",null,[9,26],null,[11,15],169,null,null,null,null,null,null,null,null,[2027,1,22],[2027,1,22],["F9","2797",null,"Frontier"]]]],[[null,232]]],[[null,["Frontier"],[[null,null,null,"ORD",null,null,"DEN",null,[6],null,[7,53],173,null,null,null,null,null,null,null,null,[2027,1,22],[2027,1,22],["F9","3171",null,"Frontier"]],[null,null,null,"DEN",null,null,"SNA",null,[8,55],null,[10,38],163,null,null,null,null,null,null,null,null,[2027,1,22],[2027,1,22],["F9","4371",null,"Frontier"]]]],[[null,300]]],[[null,["Southwest"],[[null,null,null,"MDW",null,null,"LGB",null,[15,50],null,[18,15],265,null,null,null,null,null,null,null,null,[2027,1,22],[2027,1,22],["WN","4509",null,"Southwest"]]]],[[null,424]]]]],null,null,null,[null,[null,[]]]]';
+
 describe('parseFlightResponse', () => {
+	it('reads a combined page, where each fare names its own airports', () => {
+		const html = `<script class="ds:1">AF_initDataCallback({key: 'ds:1', data:${COMBINED_PAYLOAD}, sideChannel: {}});</script>`;
+		const flights = parseFlightResponse(html);
+		expect(flights.map((f) => [f.origin, f.destination, f.price, f.stops])).toEqual([
+			['MDW', 'LAX', 271, 0],
+			['ORD', 'LAX', 232, 1],
+			['ORD', 'SNA', 300, 1],
+			['MDW', 'LGB', 424, 0]
+		]);
+		expect(flights[2]).toMatchObject({
+			departureTime: '2027-01-22T06:00:00',
+			arrivalTime: '2027-01-22T10:38:00'
+		});
+	});
+
 	// Extraction failures THROW so the flights route can cache them as a
 	// transient failure (failKey/503) instead of sticky no-inventory. [] is
 	// reserved for a successfully parsed payload with zero itineraries.

@@ -1,21 +1,26 @@
 <script lang="ts">
-	import type { EnrichedCompetition } from '$lib/server/wca/types';
+	import type { EnrichedCompetition, RegistrationAnswer } from '$lib/server/wca/types';
 	import type { FlightResult } from '$lib/server/flights/types';
 	import type { CompFlightData, FailedAirportProbe } from '$lib/types';
 	import { retryUnknownComps } from '$lib/utils/wcif-retry';
+	import { connection, untilAnswered } from '$lib/utils/connection.svelte';
 	import {
-		fetchFlightsForCompetitions,
 		searchFlightsForComp,
 		retryFailedAirportsForComp,
+		getFailedLookups,
+		searchFailedAgain,
 		resolveOutboundSegments,
 		selectFilteredFlight,
 		fetchReturnFlights,
 		shiftDate,
 		type RouteEvent
 	} from '$lib/utils/flight-search';
+	import { rememberedFlightSelection } from '$lib/utils/flight-selection-memo';
+	import { searchFlightsTwice } from '$lib/utils/recheck-flights';
 	import { findNearestAirports } from '$lib/utils/airport-lookup';
+	import { compareCosts, countChangedCosts } from '$lib/utils/cost-order';
 	import { formatMoney } from '$lib/utils/currency';
-	import { enrichWCIF } from '$lib/utils/enrich-wcif';
+	import { enrichWCIF, getRegistrationStatus } from '$lib/utils/enrich-wcif';
 	import DateRangePicker from '$lib/components/DateRangePicker.svelte';
 	import CompetitionList from '$lib/components/CompetitionList.svelte';
 	import CompetitionDrawer from '$lib/components/CompetitionDrawer.svelte';
@@ -39,8 +44,16 @@
 		type UserPreferences
 	} from '$lib/stores/preferences.svelte';
 	import { bookmarks, type BookmarkedComp } from '$lib/stores/bookmarks.svelte';
+	import {
+		afterChoosingAgain,
+		noteChoosingAgain,
+		shouldChooseAgain
+	} from '$lib/utils/flight-choice';
 	import { haversine, haversineMiles } from '$lib/utils/distance';
+	import { onScreen } from '$lib/utils/on-screen';
+	import { rankByAttention } from '$lib/utils/screen-order';
 	import { applyLocationFilters } from '$lib/utils/competition-filters';
+	import { trackFlightRuns } from '$lib/utils/flight-runs';
 	import { untrack } from 'svelte';
 	import { SvelteSet, SvelteMap } from 'svelte/reactivity';
 
@@ -127,14 +140,22 @@
 		{ activeEventsKey: string; leaveEarlyLocal: string | null }
 	>();
 	let flights = new SvelteMap<string, CompFlightData>();
+	// Shown on a card until its full search ends, and used to sort by cost. Kept out of
+	// `flights` so that nothing else (filters, the map, the drawer, saved trips) takes one
+	// for a result.
+	let firstPrices = new SvelteMap<string, FlightResult>();
+	let statusesPending = false;
 	let flightDayProgress = new SvelteMap<string, { daysCompleted: number; totalDays: number }>();
 	let flightsLoading = $state(false);
 	// Rolling buffer of route-level search events for the live FlightSearchFeed.
 	// Capped at FEED_BUFFER so we don't grow unbounded across a weekend's worth
 	// of probes. Newest pushed at the end; the feed displays the tail.
 	const FEED_BUFFER = 60;
+	const CONNECTION_LOST_MESSAGE = 'Paused: connection lost. Continues by itself once it’s back…';
 	let routeEvents = $state<Array<{ id: number; event: RouteEvent }>>([]);
 	let routeEventCounter = 0;
+	// Costs that COST sorts by while a search runs, so that cards don't move under the visitor.
+	// Updated only when they ask for it. Null when no search runs.
 	let frozenCostOrder = $state<Map<string, number> | null>(null);
 	let dataFetchedAt: string | null = $state(null);
 	let refreshStatuses = new SvelteMap<string, 'wcif' | 'flights' | 'done' | 'partial' | 'error'>();
@@ -280,10 +301,6 @@
 	// so wcifLoaded < wcifTotal is a permanent state, not an in-flight one).
 	let wcifRetriesInFlight = $state(false);
 	let wcifRateLimited = $state(false);
-	// Set at the first rate-limit pause so flights can start while the remaining
-	// WCIF loads. Latched (unlike wcifRateLimited) because closing the gate again
-	// when the pause ends would abort the flight search it just started.
-	let flightsReleased = $state(false);
 
 	// Cleanup pending WCIF fetches only on component unmount — NOT inside the
 	// retry $effect, whose re-run on `competitions = updated` would otherwise abort
@@ -329,7 +346,7 @@
 			if (!flightData) continue;
 			map.set(
 				comp.id,
-				selectFilteredFlight(flightData, comp, {
+				rememberedFlightSelection(flightData, comp, {
 					maxPrice: prefs.maxPrice,
 					maxStops: prefs.maxStops,
 					activeEvents: activeEventsByComp.get(comp.id),
@@ -393,7 +410,7 @@
 		});
 	}
 
-	/** Estimate travel cost for sorting: drive=$0.20/mi, flight=price, unknown=Infinity */
+	/** Estimate travel cost for sorting: drive=$0.20/mi, flight=price on the card, unknown=Infinity */
 	function getTravelCost(comp: EnrichedCompetition): number {
 		const dist = distances.get(comp.id);
 		const driveableRad = preferences.current.driveableRadius;
@@ -402,26 +419,34 @@
 			const miles = preferences.current.unit === 'km' ? dist / KM_PER_MILE : dist;
 			return miles * DRIVE_COST_PER_MILE;
 		}
-		return filteredFlights.get(comp.id)?.primary?.flight.price ?? Infinity;
+		const flight = flights.get(comp.id)?.primary
+			? filteredFlights.get(comp.id)?.primary?.flight
+			: firstPrices.get(comp.id);
+		return flight?.price ?? Infinity;
+	}
+
+	function getTravelCosts(): Map<string, number> {
+		return new Map(locationFilteredCompetitions.map((c) => [c.id, getTravelCost(c)]));
 	}
 
 	// Fetch flights for non-driveable competitions
 	let searchGeneration = $state(0);
 	let flightGeneration = 0;
 	let flightAbortController: AbortController | null = null;
+	let searchNewlyShown: (() => void) | null = null;
 
 	// Keyed via $derived so non-search changes (e.g. sortBy, unit, allowPartial,
 	// flights.set) produce the same string and don't tear down an active search.
-	// Gated on !loading and !wcifRetriesInFlight so WCIF status (for closed-comp
-	// deferral) is settled before probing flights — unless WCIF hits WCA's rate
-	// limit, when flights start with whatever has loaded (see detailsPending).
+	// Starts while WCIF is still loading: a comp waits for its own WCIF before its
+	// flights are searched (see detailsPending), and gets a first price meanwhile.
 	const flightSearchKey = $derived.by(() => {
 		const prefs = preferences.current;
-		if (loading || (wcifRetriesInFlight && !flightsReleased) || !prefs.homeAirport) return '';
+		if (loading || !prefs.homeAirport) return '';
 		// Scope flight search to comps the user can actually see — country/distance
 		// filters fully exclude comps from the UI, so probing flights for them
 		// (e.g. COS → Bogotá when the user picked North America only) wastes the
-		// queue and pollutes the live search feed.
+		// queue and pollutes the live search feed. The event filter is left out: the
+		// search reads it as it goes (see flightScope), so changing it restarts nothing.
 		const searchPool = locationFilteredCompetitions;
 		if (searchPool.length === 0) return '';
 		const additionalIatas = prefs.additionalHomeAirports.map((a) => a.iata).join(',');
@@ -434,43 +459,59 @@
 		const controller = new AbortController();
 		flightAbortController = controller;
 		const gen = ++flightGeneration;
+		const runs = trackFlightRuns(untrack(() => locationFilteredCompetitions));
+		let latestRun = 0;
+		untrack(() => firstPrices.clear());
 
-		untrack(() => {
+		const search = () => {
 			const prefs = preferences.current;
 			const homeAirport = prefs.homeAirport;
 			if (!homeAirport) return;
-			const searchPool = locationFilteredCompetitions;
 
-			for (const c of searchPool) {
+			const noteSchedule = (c: EnrichedCompetition) =>
 				lastSearchedSchedule.set(c.id, {
 					activeEventsKey: [...(activeEventsByComp.get(c.id) ?? [])].sort().join(','),
 					leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
 				});
+			for (const c of runs.unsearched) {
+				noteSchedule(c);
 				dirtyComps.delete(c.id);
 			}
 
-			// Snapshot current cost-sort order before loading begins
-			if (sortBy === 'cost') {
-				// eslint-disable-next-line svelte/prefer-svelte-reactivity -- built fully, assigned once, never mutated after
-				const order = new Map<string, number>();
-				const sorted = [...searchPool].sort((a, b) => getTravelCost(a) - getTravelCost(b));
-				sorted.forEach((c, i) => order.set(c.id, i));
-				frozenCostOrder = order;
-			}
+			const run = ++latestRun;
+			// eslint-disable-next-line svelte/prefer-svelte-reactivity -- not reactive state
+			const found = new Set<string>();
+			const finishLoading = () => {
+				// While this one checks expired answers again, a newer one can already be running.
+				if (gen !== flightGeneration || run !== latestRun) return;
+				runs.finish(found, flightScope);
+				flightsLoading = false;
+				frozenCostOrder = null;
+				flightDayProgress.clear();
+				routeEvents = [];
+			};
 
+			frozenCostOrder = getTravelCosts();
 			flightsLoading = true;
 			flightDayProgress.clear();
 			routeEvents = [];
 			const homeAirports = [homeAirport, ...prefs.additionalHomeAirports.map((a) => a.iata)];
-			fetchFlightsForCompetitions(
-				searchPool,
+			searchFlightsTwice(
+				() => {
+					finishLoading();
+					frozenCostOrder = getTravelCosts();
+				},
+				runs.unsearched,
 				homeAirports,
 				distances,
 				prefs.driveableRadius,
 				(updated) => {
 					// Discard stale results if a newer search has started
 					if (gen === flightGeneration) {
-						for (const [k, v] of updated) flights.set(k, v);
+						for (const [k, v] of updated) {
+							found.add(k);
+							flights.set(k, v);
+						}
 					}
 				},
 				prefs.maxDaysBeforeComp,
@@ -489,28 +530,43 @@
 				controller.signal,
 				{
 					currency: prefs.currency,
+					shouldChooseAgain: (c, earlier) => untrack(() => needsNewFlights(c, earlier)),
 					maxStops: prefs.maxStops,
 					allowSameDayArrival: prefs.allowSameDayArrival,
 					allowSameDayReturn: prefs.allowSameDayReturn,
 					arrivalBufferMinutes: prefs.arrivalBufferMinutes,
 					departureBufferMinutes: prefs.departureBufferMinutes,
-					getCompOptions: (c) => ({
-						activeEvents: activeEventsByComp.get(c.id),
-						leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
-					}),
-					detailsPending: () => wcifRetriesInFlight
+					getCompOptions: (c) => {
+						// The event filter can have changed since the search started
+						noteSchedule(c);
+						return {
+							activeEvents: activeEventsByComp.get(c.id),
+							leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
+						};
+					},
+					// This search starts just before the effect that loads the details, and the
+					// controller stays until expired details have been checked too.
+					detailsPending: (c) =>
+						retryKey !== wcifKey || (c.wcif ? wcifAbortController !== null : wcifRetriesInFlight),
+					statusesPending: () => statusesPending,
+					isWanted: (c) => flightScope.has(c.id),
+					getRank: () => untrack(() => fareRank),
+					onFirstPrice: (compId, fare) => {
+						if (gen === flightGeneration) firstPrices.set(compId, fare.flight);
+					}
 				}
-			).then(() => {
-				if (gen === flightGeneration) {
-					flightsLoading = false;
-					frozenCostOrder = null;
-					flightDayProgress.clear();
-					routeEvents = [];
-				}
-			});
-		});
+			).then(finishLoading);
+		};
+		untrack(search);
+		searchNewlyShown = () => {
+			if (!runs.startNext(flightScope, flights)) return;
+			// The new run retries failed lookups itself
+			retryAllAbortController?.abort();
+			search();
+		};
 
 		return () => {
+			searchNewlyShown = null;
 			controller.abort();
 			if (flightAbortController === controller) {
 				flightAbortController = null;
@@ -552,70 +608,94 @@
 		);
 	});
 
+	// Flights are searched for what the event filter shows, plus the competition in the drawer.
+	const flightScope = $derived(new Set([...wcifScopedCompetitions.map((c) => c.id), drawerCompId]));
+
+	const wcifKey = $derived(
+		`${searchGeneration}:${wcifScopedCompetitions.map((c) => c.id).join(',')}`
+	);
+
 	$effect(() => {
 		if (!hasSearched || loading || competitions.length === 0) return;
 		const scoped = wcifScopedCompetitions;
-		const key = `${searchGeneration}:${scoped.map((c) => c.id).join(',')}`;
-		if (key === retryKey) return;
-		retryKey = key;
+		if (wcifKey === retryKey) return;
+		retryKey = wcifKey;
 
 		wcifAbortController?.abort();
 		wcifAbortController = null;
-		const targetIds = new Set(scoped.filter((c) => c.wcif === null).map((c) => c.id));
+		const targetIds = new Set(
+			scoped.filter((c) => c.wcif === null || c.wcif.staleFrom).map((c) => c.id)
+		);
 		if (targetIds.size === 0) {
 			wcifRetriesInFlight = false;
 			wcifRateLimited = false;
-			flightsReleased = false;
 			return;
 		}
 
 		const controller = new AbortController();
 		wcifAbortController = controller;
 		const gen = ++retryGeneration;
-		wcifRetriesInFlight = true;
+		// Expired details are already on screen, so checking them holds nothing up.
+		wcifRetriesInFlight = scoped.some((c) => c.wcif === null);
 		wcifRateLimited = false;
-		retryUnknownComps(
-			competitions,
-			(updated) => {
-				if (gen === retryGeneration) competitions = updated;
-			},
-			{
-				targetIds,
-				signal: controller.signal,
-				onRateLimitChange: (limited) => {
-					if (gen !== retryGeneration) return;
-					wcifRateLimited = limited;
-					if (limited) flightsReleased = true;
+		const { signal } = controller;
+		const getRank = () => untrack(() => detailsRank);
+		const showUpdated = (updated: EnrichedCompetition[]) => {
+			if (gen === retryGeneration) competitions = updated;
+		};
+		retryUnknownComps(competitions, showUpdated, {
+			targetIds,
+			signal,
+			getRank,
+			expired: 'accept',
+			onRateLimitChange: (limited) => {
+				if (gen === retryGeneration) wcifRateLimited = limited;
+			}
+		})
+			.finally(() => {
+				if (gen === retryGeneration) {
+					wcifRetriesInFlight = false;
+					wcifRateLimited = false;
 				}
-			}
-		).finally(() => {
-			if (gen === retryGeneration) {
-				wcifRetriesInFlight = false;
-				wcifRateLimited = false;
-				flightsReleased = false;
+			})
+			.then(() =>
+				retryUnknownComps(competitions, showUpdated, {
+					targetIds,
+					signal,
+					getRank,
+					expired: 'recheck'
+				})
+			)
+			.finally(() => {
 				if (wcifAbortController === controller) wcifAbortController = null;
-			}
-		});
+			});
 	});
 
-	// Filter + sort
+	// Search what the event filter hid during the last search and shows now. Placed after the
+	// effect above, which marks their details as loading, so that the search waits for those.
+	$effect(() => {
+		void flightScope;
+		untrack(() => searchNewlyShown?.());
+	});
+
+	// The cards on screen
 	const filteredCompetitions = $derived.by(() => {
+		let result: typeof competitions = sortedCompetitions;
+
+		if (hideClosed) {
+			result = result.filter((c) => getRegistrationStatus(c) !== 'closed');
+		}
+
+		return result;
+	});
+
+	// Filter + sort, with closed competitions still in their place
+	const sortedCompetitions = $derived.by(() => {
 		const prefs = preferences.current;
 		let result: typeof competitions = locationFilteredCompetitions;
 
-		if (hideClosed) {
-			result = result.filter(
-				(c) =>
-					c.wcif === null ||
-					c.wcif.registrationStatus === 'open' ||
-					c.wcif.registrationStatus === 'waitlist' ||
-					c.wcif.registrationStatus === 'on-the-spot' ||
-					c.wcif.registrationStatus === 'not-open-yet'
-			);
-		}
-
 		if (prefs.hideWaitlist) {
-			result = result.filter((c) => c.wcif?.registrationStatus !== 'waitlist');
+			result = result.filter((c) => getRegistrationStatus(c) !== 'waitlist');
 		}
 
 		if (selectedEvents.size > 0) {
@@ -658,14 +738,10 @@
 		result = [...result].sort((a, b) => {
 			switch (sortBy) {
 				case 'cost': {
-					if (frozenCostOrder) {
-						return (
-							(frozenCostOrder.get(a.id) ?? Infinity) - (frozenCostOrder.get(b.id) ?? Infinity)
-						);
-					}
-					const costA = getTravelCost(a);
-					const costB = getTravelCost(b);
-					return costA - costB;
+					const costOf = frozenCostOrder
+						? (c: EnrichedCompetition) => frozenCostOrder?.get(c.id) ?? Infinity
+						: getTravelCost;
+					return compareCosts(costOf(a), costOf(b));
 				}
 				case 'distance': {
 					const da = distances.get(a.id) ?? Infinity;
@@ -683,12 +759,33 @@
 		return result;
 	});
 
+	// Fares load in the order the cards appear. Details do too, but hidden closed competitions
+	// keep their place there: only their details can say that they allow on-the-spot entries.
+	// Whatever the visitor opened or scrolled to goes ahead of that order. Read untracked, so
+	// that re-sorting, filtering or scrolling changes what loads next without restarting a
+	// search.
+	const fareRank = $derived(rankByAttention(filteredCompetitions, drawerCompId, onScreen));
+	const detailsRank = $derived(
+		rankByAttention(sortedCompetitions, drawerCompId, onScreen, fareRank)
+	);
+
 	const closedCount = $derived(
-		locationFilteredCompetitions.filter((c) => c.wcif?.registrationStatus === 'closed').length
+		locationFilteredCompetitions.filter((c) => getRegistrationStatus(c) === 'closed').length
 	);
 	const waitlistCount = $derived(
-		locationFilteredCompetitions.filter((c) => c.wcif?.registrationStatus === 'waitlist').length
+		locationFilteredCompetitions.filter((c) => getRegistrationStatus(c) === 'waitlist').length
 	);
+
+	/** Prices that arrived or changed since the cards were last put in order. */
+	const newPriceCount = $derived(
+		frozenCostOrder ? countChangedCosts(frozenCostOrder, filteredCompetitions, getTravelCost) : null
+	);
+
+	function setSort(sort: typeof sortBy) {
+		sortBy = sort;
+		// Choosing COST, also when it was chosen already, puts the prices so far in order.
+		if (sort === 'cost' && frozenCostOrder) frozenCostOrder = getTravelCosts();
+	}
 
 	// Filter-aware empty-state copy: when the search DID find competitions but
 	// the user's own filters hid every one, say so — the default StatusMessage
@@ -784,13 +881,14 @@
 	// → flights.set), so these derivations react without extra wiring.
 	const wcifLoaded = $derived(wcifScopedCompetitions.filter((c) => c.wcif !== null).length);
 	const wcifTotal = $derived(wcifScopedCompetitions.length);
-	const nonDriveableCount = $derived(
-		locationFilteredCompetitions.filter((c) => {
+	const nonDriveable = $derived(
+		wcifScopedCompetitions.filter((c) => {
 			const dist = distances.get(c.id);
 			return dist === undefined || dist > preferences.current.driveableRadius;
-		}).length
+		})
 	);
-	const flightsResolved = $derived(flights.size);
+	const nonDriveableCount = $derived(nonDriveable.length);
+	const flightsResolved = $derived(nonDriveable.filter((c) => flights.has(c.id)).length);
 	const flightModeSubtitle = $derived.by(() => {
 		const p = preferences.current;
 		if (p.maxDaysBeforeComp === 1) {
@@ -811,6 +909,16 @@
 			? 'Searching flight fares'
 			: `Flight fares about ${quartile * 25}% loaded`;
 	});
+
+	/** If this fails, cards go by the list's dates until their details load. */
+	async function fetchStatuses(range: string): Promise<Record<string, RegistrationAnswer>> {
+		try {
+			const res = await untilAnswered(() => fetch(`/api/competitions/status?${range}`));
+			return res.ok ? (await res.json()).statuses : {};
+		} catch {
+			return {};
+		}
+	}
 
 	async function searchCompetitions(start: string, end: string) {
 		// Client-side date range validation (server also enforces 90 days)
@@ -842,6 +950,7 @@
 		loading = true;
 		error = null;
 		flights.clear();
+		firstPrices.clear();
 		flightDayProgress.clear();
 		routeEvents = [];
 		customActiveEventsByComp.clear();
@@ -855,9 +964,12 @@
 		retryGeneration++;
 		retryKey = '';
 		wcifRetriesInFlight = false;
-		flightsReleased = false;
 		try {
-			const res = await fetch(`/api/competitions?start=${start}&end=${end}`);
+			const range = `start=${start}&end=${end}`;
+			const list = fetch(`/api/competitions?${range}`);
+			// Sent along with the list, and never holds it up.
+			const statuses = fetchStatuses(range);
+			const res = await list;
 			if (!res.ok) {
 				let msg = `Request failed (${res.status})`;
 				try {
@@ -870,7 +982,13 @@
 			}
 			const body = await res.json();
 			competitions = body.competitions;
-			searchGeneration++;
+			const generation = ++searchGeneration;
+			statusesPending = true;
+			void statuses.then((answers) => {
+				if (generation !== searchGeneration) return;
+				statusesPending = false;
+				for (const comp of competitions) comp.registrationAnswer = answers[comp.id];
+			});
 			dataFetchedAt = body.fetchedAt ?? new Date().toISOString();
 			startDate = start;
 			endDate = end;
@@ -953,7 +1071,8 @@
 						result.primary === null && existingFlight?.primary
 							? {
 									...existingFlight,
-									failedAirports: result.failedAirports ?? existingFlight.failedAirports
+									failedAirports: result.failedAirports ?? existingFlight.failedAirports,
+									failedLookups: result.failedLookups ?? existingFlight.failedLookups
 								}
 							: result;
 					if (result.primary === null && existingFlight?.primary) {
@@ -998,11 +1117,90 @@
 		setTimeout(() => setRefreshStatus(compId, null), 2500);
 	}
 
-	async function retryCompFailedAirports(
-		compId: string,
-		probes?: FailedAirportProbe[],
+	function updateBookmarkFare(comp: EnrichedCompetition, data: CompFlightData) {
+		if (!bookmarks.has(comp.id)) return;
+		const prefs = preferences.current;
+		const selected = selectFilteredFlight(data, comp, {
+			maxPrice: prefs.maxPrice,
+			maxStops: prefs.maxStops,
+			activeEvents: activeEventsByComp.get(comp.id),
+			arrivalBufferMinutes: prefs.arrivalBufferMinutes,
+			primaryHome: prefs.homeAirport
+		});
+		const primary = selected.primary ?? data.primary;
+		if (!primary) return;
+		bookmarks.updateFlightSnapshot(comp.id, {
+			price: primary.flight.price,
+			currency: primary.flight.currency || data.currency || prefs.currency,
+			route: `${primary.flight.origin} → ${primary.flight.destination}`
+		});
+	}
+
+	/** Search again for competitions that had failed lookups, using the cache for the rest. */
+	async function searchCompsAgain(
+		comps: EnrichedCompetition[],
+		onProgress?: (done: number) => void,
 		signal?: AbortSignal
 	) {
+		const prefs = preferences.current;
+		if (!prefs.homeAirport) return;
+		const byId = new Map(comps.map((c) => [c.id, c]));
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- not reactive state
+		const answered = new Set<string>();
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- not reactive state
+		const searching = new Set<string>();
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- not reactive state
+		const schedules = new Map<
+			string,
+			{ activeEventsKey: string; leaveEarlyLocal: string | null }
+		>();
+		try {
+			await searchFailedAgain(
+				comps,
+				flights,
+				[prefs.homeAirport, ...prefs.additionalHomeAirports.map((a) => a.iata)],
+				prefs.maxDaysBeforeComp,
+				(compId, result, isNew) => {
+					flights.set(compId, result);
+					if (isNew) {
+						lastSearchedSchedule.set(compId, schedules.get(compId)!);
+						syncDirtyComp(compId);
+					}
+					updateBookmarkFare(byId.get(compId)!, result);
+					onProgress?.(answered.add(compId).size);
+					searching.delete(compId);
+					setRefreshStatus(compId, result.failedLookups ? 'partial' : 'done');
+					setTimeout(() => setRefreshStatus(compId, null), 2500);
+				},
+				(event) => {
+					if (event.kind !== 'start' || searching.has(event.compId)) return;
+					searching.add(event.compId);
+					setRefreshStatus(event.compId, 'flights');
+				},
+				signal,
+				{
+					currency: prefs.currency,
+					maxStops: prefs.maxStops,
+					allowSameDayArrival: prefs.allowSameDayArrival,
+					allowSameDayReturn: prefs.allowSameDayReturn,
+					arrivalBufferMinutes: prefs.arrivalBufferMinutes,
+					departureBufferMinutes: prefs.departureBufferMinutes,
+					getCompOptions: (c) => {
+						const activeEvents = activeEventsByComp.get(c.id);
+						const leaveEarlyLocal = leaveEarlyByComp.get(c.id) ?? null;
+						const activeEventsKey = [...(activeEvents ?? [])].sort().join(',');
+						schedules.set(c.id, { activeEventsKey, leaveEarlyLocal });
+						return { activeEvents, leaveEarlyLocal };
+					}
+				}
+			);
+			dataFetchedAt = new Date().toISOString();
+		} finally {
+			for (const compId of searching) setRefreshStatus(compId, null);
+		}
+	}
+
+	async function retryCompFailedAirports(compId: string, probes?: FailedAirportProbe[]) {
 		const comp = competitions.find((c) => c.id === compId);
 		const existing = flights.get(compId);
 		const prefs = preferences.current;
@@ -1013,6 +1211,7 @@
 
 		const dist = distances.get(compId);
 		if (dist !== undefined && dist <= prefs.driveableRadius) return;
+		if (!probes) return searchCompsAgain([comp]);
 
 		const homeAirports = [prefs.homeAirport, ...prefs.additionalHomeAirports.map((a) => a.iata)];
 		const activeEvents = activeEventsByComp.get(compId);
@@ -1029,44 +1228,17 @@
 				allowSameDayReturn: prefs.allowSameDayReturn,
 				arrivalBufferMinutes: prefs.arrivalBufferMinutes,
 				departureBufferMinutes: prefs.departureBufferMinutes,
-				probes,
-				signal
+				probes
 			});
-			if (signal?.aborted) {
-				setRefreshStatus(compId, null);
-				return;
-			}
 			flights.set(compId, merged);
-			if (bookmarks.has(compId)) {
-				const selected = selectFilteredFlight(merged, comp, {
-					maxPrice: prefs.maxPrice,
-					maxStops: prefs.maxStops,
-					activeEvents,
-					arrivalBufferMinutes: prefs.arrivalBufferMinutes,
-					primaryHome: prefs.homeAirport
-				});
-				const primary = selected.primary ?? merged.primary;
-				if (primary) {
-					bookmarks.updateFlightSnapshot(compId, {
-						price: primary.flight.price,
-						currency: primary.flight.currency || merged.currency || prefs.currency,
-						route: `${primary.flight.origin} → ${primary.flight.destination}`
-					});
-				}
-			}
+			updateBookmarkFare(comp, merged);
 			dataFetchedAt = new Date().toISOString();
-			const retriedKeys = new Set(
-				(probes ?? existing.failedAirports ?? []).map((p) => `${p.origin}:${p.destination}`)
-			);
+			const retriedKeys = new Set(probes.map((p) => `${p.origin}:${p.destination}`));
 			const anyStillFailed = (merged.failedAirports ?? []).some((p) =>
 				retriedKeys.has(`${p.origin}:${p.destination}`)
 			);
 			setRefreshStatus(compId, anyStillFailed ? 'partial' : 'done');
 		} catch {
-			if (signal?.aborted) {
-				setRefreshStatus(compId, null);
-				return;
-			}
 			setRefreshStatus(compId, 'error');
 		}
 		setTimeout(() => setRefreshStatus(compId, null), 2500);
@@ -1077,29 +1249,34 @@
 			const dist = distances.get(c.id);
 			const isDriveable = dist !== undefined && dist <= preferences.current.driveableRadius;
 			if (isDriveable) return false;
-			return (flights.get(c.id)?.failedAirports?.length ?? 0) > 0;
+			return getFailedLookups(flights.get(c.id)).length > 0;
 		})
 	);
 
 	const failedRouteCount = $derived(
-		failedFlightComps.reduce((sum, c) => sum + (flights.get(c.id)?.failedAirports?.length ?? 0), 0)
+		failedFlightComps.reduce(
+			(sum, c) =>
+				sum +
+				new Set(getFailedLookups(flights.get(c.id)).map((p) => `${p.origin}:${p.destination}`))
+					.size,
+			0
+		)
 	);
 
 	async function retryAllFailedFlights() {
 		if (retryingAllFailed || flightsLoading || failedFlightComps.length === 0) return;
-		const compIds = failedFlightComps.map((c) => c.id);
+		const comps = failedFlightComps;
 		const controller = new AbortController();
 		retryAllAbortController = controller;
 		retryingAllFailed = true;
-		retryAllProgress = { done: 0, total: compIds.length };
+		retryAllProgress = { done: 0, total: comps.length };
 
 		try {
-			for (let i = 0; i < compIds.length; i++) {
-				if (controller.signal.aborted) break;
-				await retryCompFailedAirports(compIds[i], undefined, controller.signal);
-				if (controller.signal.aborted) break;
-				retryAllProgress = { done: i + 1, total: compIds.length };
-			}
+			await searchCompsAgain(
+				comps,
+				(done) => (retryAllProgress = { done, total: comps.length }),
+				controller.signal
+			);
 		} finally {
 			if (retryAllAbortController === controller) {
 				retryAllAbortController = null;
@@ -1113,7 +1290,8 @@
 		retryAllAbortController?.abort();
 	}
 
-	async function regenerateCompFlights(compId: string) {
+	/** `isQuiet`: nobody asked for it, so the card only says something if its flights change. */
+	async function regenerateCompFlights(compId: string, isQuiet = false) {
 		const comp = competitions.find((c) => c.id === compId);
 		const prefs = preferences.current;
 		if (!comp || !prefs.homeAirport) return;
@@ -1129,7 +1307,7 @@
 		const activeEvents = activeEventsByComp.get(compId);
 		const leaveEarlyLocal = leaveEarlyByComp.get(compId) ?? null;
 
-		setRefreshStatus(compId, 'flights');
+		if (!isQuiet) setRefreshStatus(compId, 'flights');
 		try {
 			const result = await searchFlightsForComp(
 				comp,
@@ -1141,6 +1319,7 @@
 				undefined,
 				{
 					currency: prefs.currency,
+					patient: isQuiet,
 					maxStops: prefs.maxStops,
 					activeEvents,
 					leaveEarlyLocal,
@@ -1150,7 +1329,10 @@
 					departureBufferMinutes: prefs.departureBufferMinutes
 				}
 			);
-			flights.set(compId, result);
+			const { fares, status } = isQuiet
+				? afterChoosingAgain(flights.get(compId), result)
+				: { fares: result, status: 'done' as const };
+			flights.set(compId, fares);
 			lastSearchedSchedule.set(compId, {
 				activeEventsKey: [...(activeEvents ?? [])].sort().join(','),
 				leaveEarlyLocal
@@ -1174,12 +1356,51 @@
 					});
 				}
 			}
-			setRefreshStatus(compId, 'done');
+			if (!status) return;
+			setRefreshStatus(compId, status);
 		} catch {
 			setRefreshStatus(compId, 'error');
 		}
 		setTimeout(() => setRefreshStatus(compId, null), 2500);
 	}
+
+	// The event filter decides which details load and which events count, so a change can
+	// make other flights right for a card that was already searched.
+	function needsNewFlights(c: EnrichedCompetition, data = flights.get(c.id)): boolean {
+		const prefs = preferences.current;
+		return shouldChooseAgain(
+			c,
+			data,
+			{
+				activeEvents: activeEventsByComp.get(c.id),
+				leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null,
+				allowSameDayReturn: prefs.allowSameDayReturn,
+				arrivalBufferMinutes: prefs.arrivalBufferMinutes,
+				departureBufferMinutes: prefs.departureBufferMinutes
+			},
+			{
+				isEdited: dirtyComps.has(c.id),
+				isDriveable: (distances.get(c.id) ?? Infinity) <= prefs.driveableRadius,
+				skipClosed: prefs.skipClosedFlights
+			}
+		);
+	}
+
+	// A search that is still running looks after its own. Once it has ended, they are
+	// searched again here, one after another. Each one that ends wakes this up for the next,
+	// also when the filter changed meanwhile or nothing came of it.
+	let isChoosingAgain = $state(false);
+	$effect(() => {
+		if (flightsLoading || isChoosingAgain) return;
+		const next = wcifScopedCompetitions.find((c) => needsNewFlights(c));
+		const outdated = next && flights.get(next.id);
+		if (!outdated) return;
+		untrack(() => {
+			noteChoosingAgain(outdated);
+			isChoosingAgain = true;
+			regenerateCompFlights(next.id, true).finally(() => (isChoosingAgain = false));
+		});
+	});
 
 	function backfillOutboundSegments(
 		data: CompFlightData,
@@ -1352,6 +1573,7 @@
 		hasSearched = false;
 		competitions = [];
 		flights.clear();
+		firstPrices.clear();
 		flightDayProgress.clear();
 		routeEvents = [];
 		customActiveEventsByComp.clear();
@@ -1574,7 +1796,11 @@
 					label="WCIF RECORDS"
 					current={wcifLoaded}
 					total={wcifTotal}
-					subtitle={wcifRateLimited ? 'Paused briefly for WCA API rate limit…' : undefined}
+					subtitle={connection.lost
+						? CONNECTION_LOST_MESSAGE
+						: wcifRateLimited
+							? 'Paused briefly for WCA API rate limit…'
+							: undefined}
 				/>
 			{/if}
 			{#if flightsLoading && nonDriveableCount > 0}
@@ -1582,7 +1808,7 @@
 					label="FLIGHT FARES"
 					current={Math.min(flightsResolved, nonDriveableCount)}
 					total={nonDriveableCount}
-					subtitle={flightModeSubtitle}
+					subtitle={connection.lost ? CONNECTION_LOST_MESSAGE : flightModeSubtitle}
 				/>
 				<FlightSearchFeed events={routeEvents} currency={preferences.current.currency} />
 				<p class="sr-only" role="status">{fareAnnouncement}</p>
@@ -1592,8 +1818,8 @@
 			<div class="flex flex-wrap items-center justify-between gap-2">
 				<SortControl
 					currentSort={sortBy}
-					onSort={(s) => (sortBy = s as typeof sortBy)}
-					{flightsLoading}
+					onSort={(s) => setSort(s as typeof sortBy)}
+					{newPriceCount}
 				/>
 
 				<div
@@ -1687,8 +1913,10 @@
 				onRetry={handleRetry}
 				{distances}
 				{flights}
+				{firstPrices}
 				{filteredFlights}
 				{flightsLoading}
+				statusesLoading={wcifRetriesInFlight}
 				{flightDayProgress}
 				{dataFetchedAt}
 				onRefresh={refreshCompetition}

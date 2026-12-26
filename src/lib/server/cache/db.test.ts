@@ -8,7 +8,16 @@ import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { getCache, setCache, cleanExpired, initTable, ensureAutoVacuum, dbMode } from './db';
+import {
+	getCache,
+	getCacheEntry,
+	setCache,
+	cleanExpired,
+	initTable,
+	ensureAutoVacuum,
+	dbMode
+} from './db';
+import { MAX_STALE, TTL } from './constants';
 
 const BASE_TIME = 1_700_000_000_000; // fixed base for predictable Date.now()
 
@@ -43,6 +52,17 @@ describe('cache db', () => {
 
 		const result = getCache(key);
 		expect(result).toBeNull();
+	});
+
+	it('getCacheEntry returns an expired entry only within the extra time given', () => {
+		const key = 'db-test:entry:' + Date.now();
+		setCache(key, 'old', 60_000);
+		vi.advanceTimersByTime(61_000);
+
+		expect(getCacheEntry(key)).toBeNull();
+		expect(getCacheEntry(key, 1_000)).toEqual({ value: 'old', expiresAt: BASE_TIME + 60_000 });
+		vi.advanceTimersByTime(1);
+		expect(getCacheEntry(key, 1_000)).toBeNull();
 	});
 
 	it('setCache overwrites existing key with new value', () => {
@@ -89,6 +109,32 @@ describe('cache db', () => {
 		expect(getCache(`${prefix}:short`)).toBeNull();
 		// Long entry still valid
 		expect(getCache<string>(`${prefix}:long`)).toBe('long-lived');
+	});
+
+	it('cleanExpired keeps expired answers that can still be shown, but never a fare', () => {
+		const HOUR = 60 * 60 * 1000;
+		const fare = 'flights:DEN:LAX:db-test';
+		const empty = 'flights:empty:DEN:LAX:db-test';
+		const details = 'wcif:DbTest2025';
+		const failure = 'wcif:fail:DbTest2025';
+		setCache(fare, 'fare', TTL.FLIGHTS);
+		setCache(empty, true, TTL.FLIGHTS_EMPTY);
+		setCache(details, 'details', TTL.WCIF);
+		setCache(failure, true, TTL.WCIF_FAILURE);
+		const isStored = (key: string) => getCacheEntry(key, Infinity) !== null;
+		const cleanAtAge = (ms: number) => {
+			vi.setSystemTime(BASE_TIME + ms);
+			cleanExpired();
+			return [fare, empty, details].map(isStored);
+		};
+
+		expect(cleanAtAge(12 * HOUR)).toEqual([true, true, true]);
+		expect(isStored(failure)).toBe(false);
+		expect(getCacheEntry(empty, MAX_STALE.FLIGHTS_EMPTY)).not.toBeNull();
+		expect(cleanAtAge(12 * HOUR + 1)).toEqual([false, false, true]);
+		expect(cleanAtAge(24 * HOUR)).toEqual([false, false, true]);
+		expect(getCacheEntry(details, MAX_STALE.WCIF)).not.toBeNull();
+		expect(cleanAtAge(24 * HOUR + 1)).toEqual([false, false, false]);
 	});
 
 	it('getCache returns null and deletes row when JSON is corrupted', () => {

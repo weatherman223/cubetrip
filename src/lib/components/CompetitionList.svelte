@@ -30,7 +30,9 @@
 		driveableRadius = 300,
 		unit = 'miles',
 		flights = new Map(),
+		firstPrices = new Map(),
 		flightsLoading = false,
+		statusesLoading = false,
 		flightDayProgress = new Map(),
 		dataFetchedAt = null,
 		onRefresh = null,
@@ -59,7 +61,10 @@
 		driveableRadius?: number;
 		unit?: string;
 		flights?: Map<string, ExtendedCompFlightData>;
+		/** Real fares to show until a competition has a result of its own. */
+		firstPrices?: Map<string, FlightResult>;
 		flightsLoading?: boolean;
+		statusesLoading?: boolean;
 		flightDayProgress?: Map<string, { daysCompleted: number; totalDays: number }>;
 		dataFetchedAt?: string | null;
 		onRefresh?: ((compId: string) => void) | null;
@@ -82,6 +87,20 @@
 		onOpenDrawer?: (compId: string) => void;
 		filteredFlights?: Map<string, FilteredCompFlightSelection>;
 	} = $props();
+
+	// Drawing every card of a long search at once freezes the page, on a phone for half a
+	// second. So the first screen comes first and the rest follows in steps.
+	const STEP = 8;
+	let drawnCount = $state(STEP);
+	const total = $derived(competitions.length);
+	$effect(() => {
+		if (loading) {
+			drawnCount = STEP;
+		} else if (drawnCount < total) {
+			const nextStep = setTimeout(() => (drawnCount += STEP));
+			return () => clearTimeout(nextStep);
+		}
+	});
 </script>
 
 {#if loading}
@@ -92,7 +111,7 @@
 	<StatusMessage variant="empty" message={emptyMessage ?? undefined} />
 {:else}
 	<div class="flex flex-col gap-4">
-		{#each competitions as competition (competition.id)}
+		{#each competitions.slice(0, drawnCount) as competition (competition.id)}
 			{@const dist = distances.get(competition.id) ?? null}
 			{@const flightData = flights.get(competition.id)}
 			{@const filtered = filteredFlights.get(competition.id)}
@@ -128,12 +147,14 @@
 				{isDriveable}
 				{unit}
 				cheapestFlight={flight}
+				firstPrice={flightData?.primary ? null : (firstPrices.get(competition.id) ?? null)}
 				flightFetchedAt={primaryFlight?.fetchedAt ?? null}
 				flightDaysBefore={primaryFlight?.daysBefore ?? null}
 				{cheaperAltFlight}
 				{cheaperFromAltFlight}
 				flightFallbackUrl={primaryFlight?.fallbackUrl ?? flightData?.fallbackUrl ?? null}
 				flightLoading={flightsLoading && !isDriveable && !flightData}
+				statusLoading={statusesLoading}
 				flightDayProgress={dayProgress}
 				hasConflict={conflict}
 				nearestAirportIata={flightData?.nearestAirportIata ?? null}

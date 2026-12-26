@@ -347,6 +347,119 @@ describe('retryUnknownComps', () => {
 		expect(fetch).toHaveBeenCalledTimes(5);
 	});
 
+	describe('lost connection', () => {
+		const lost = () => Promise.reject(new TypeError('Failed to fetch'));
+		const makeComps = (n: number) =>
+			Array.from({ length: n }, (_, i) => makeEnrichedCompetition({ id: `Drop${i}`, wcif: null }));
+
+		beforeEach(() => vi.stubGlobal('window', new EventTarget()));
+
+		afterEach(async () => {
+			// The outage is shared by all requests: let it end before the next test.
+			vi.mocked(fetch).mockImplementation(() => mockFetchOk(makeWCIF()));
+			await vi.advanceTimersByTimeAsync(5000);
+			await retryUnknownComps(makeComps(1), vi.fn());
+		});
+
+		it('waits out a one-minute drop and loads every competition', async () => {
+			const comps = makeComps(20);
+			const wcifData = makeWCIF();
+			const rateLimited = vi.fn();
+			let online = true;
+			let served = 0;
+			vi.mocked(fetch).mockImplementation(() => {
+				if (++served === 9) online = false;
+				return online ? mockFetchOk(wcifData) : lost();
+			});
+
+			const promise = retryUnknownComps(comps, vi.fn(), { onRateLimitChange: rateLimited });
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(comps.filter((c) => c.wcif)).toHaveLength(8);
+
+			online = true;
+			await vi.advanceTimersByTimeAsync(5000);
+			await promise;
+			expect(comps.filter((c) => c.wcif === null)).toHaveLength(0);
+			// A rate-limit pause lets flights start early; a lost connection must not.
+			expect(rateLimited).not.toHaveBeenCalledWith(true);
+		});
+
+		it('gives up on a server that stays silent for 5 minutes', async () => {
+			const done = vi.fn();
+			vi.mocked(fetch).mockImplementation(lost);
+			void retryUnknownComps(makeComps(1), vi.fn()).then(done);
+
+			await vi.advanceTimersByTimeAsync(4 * 60_000);
+			expect(done).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(2 * 60_000);
+			expect(done).toHaveBeenCalled();
+		});
+
+		it('cancels at once while waiting', async () => {
+			const controller = new AbortController();
+			const done = vi.fn();
+			vi.mocked(fetch).mockImplementation(lost);
+			void retryUnknownComps(makeComps(20), vi.fn(), { signal: controller.signal }).then(done);
+			await vi.advanceTimersByTimeAsync(500);
+
+			controller.abort();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(done).toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(60_000);
+			// The 6 that were running and one check whether the server answers.
+			expect(fetch).toHaveBeenCalledTimes(7);
+		});
+	});
+
+	describe('screen order', () => {
+		const rankOf = (ids: string[]) => new Map(ids.map((id, i) => [id, i]));
+		const requestedIds = () =>
+			vi.mocked(fetch).mock.calls.map((c) => String(c[0]).replace('/api/wcif/', ''));
+
+		it('loads from the top card down, then comps hidden by a filter', async () => {
+			const comps = ['Hidden1', 'C', 'Hidden2', 'A', 'B'].map((id) =>
+				makeEnrichedCompetition({ id, wcif: null })
+			);
+			vi.mocked(fetch).mockImplementation(() => mockFetchOk(makeWCIF()));
+
+			await retryUnknownComps(comps, vi.fn(), { getRank: () => rankOf(['A', 'B', 'C']) });
+
+			expect(requestedIds()).toEqual(['A', 'B', 'C', 'Hidden1', 'Hidden2']);
+			for (const c of comps) expect(c.wcif).not.toBeNull();
+		});
+
+		it('follows a new order for comps not requested yet, without repeating any', async () => {
+			const ids = Array.from({ length: 12 }, (_, i) => `Comp${i}`);
+			const comps = ids.map((id) => makeEnrichedCompetition({ id, wcif: null }));
+			let rank = rankOf(ids);
+			vi.mocked(fetch).mockImplementation(() => mockFetchOk(makeWCIF()));
+
+			const promise = retryUnknownComps(comps, vi.fn(), { getRank: () => rank });
+			rank = rankOf([...ids].reverse()); // the first 6 are already in flight
+			await promise;
+
+			expect(requestedIds()).toEqual([...ids.slice(0, 6), ...ids.slice(6).reverse()]);
+		});
+
+		it('resumes from the top card after a rate-limit pause', async () => {
+			const ids = Array.from({ length: 10 }, (_, i) => `Comp${i}`);
+			const comps = ids.map((id) => makeEnrichedCompetition({ id, wcif: null }));
+			let paused = false;
+			vi.mocked(fetch).mockImplementation(() =>
+				paused ? mockFetchOk(makeWCIF()) : Promise.resolve(limited())
+			);
+
+			const promise = retryUnknownComps(comps, vi.fn(), {
+				getRank: () => rankOf([...ids].reverse()),
+				onRateLimitChange: () => (paused = true)
+			});
+			await vi.runAllTimersAsync();
+			await promise;
+
+			expect(requestedIds().slice(-10)).toEqual([...ids].reverse());
+		});
+	});
+
 	it('halts cleanly when AbortSignal is aborted', async () => {
 		const comps = [
 			makeEnrichedCompetition({ id: 'AbortComp1', wcif: null }),
@@ -366,5 +479,56 @@ describe('retryUnknownComps', () => {
 
 		expect(vi.mocked(fetch).mock.calls.length).toBeLessThanOrEqual(2);
 		expect(comps[0].wcif).toBeNull();
+	});
+
+	describe('expired details', () => {
+		const READ_AT = '2025-07-01T10:00:00.000Z';
+		const respond = (body: unknown) =>
+			Promise.resolve({ ok: true, status: 200, json: async () => body } as unknown as Response);
+		const urls = () => vi.mocked(fetch).mock.calls.map((c) => String(c[0]));
+		const run = async (promise: Promise<void>) => {
+			await vi.runAllTimersAsync();
+			await promise;
+		};
+		const oldComp = (id: string) =>
+			makeEnrichedCompetition({
+				id,
+				wcif: {
+					onTheSpotRegistration: false,
+					competitorLimit: 100,
+					competitorCount: 10,
+					registrationStatus: 'open',
+					scheduleStartTime: null,
+					scheduleEndTime: null,
+					venueTimezone: null,
+					staleFrom: READ_AT
+				}
+			});
+
+		it('are accepted with the time they were read, then replaced by a recheck', async () => {
+			const comps = [makeEnrichedCompetition({ id: 'CompA', wcif: null })];
+			vi.mocked(fetch).mockImplementation((url) =>
+				respond(
+					String(url).includes('stale=1')
+						? { wcif: makeWCIF({ competitorCount: 40 }), staleFrom: READ_AT }
+						: { wcif: makeWCIF({ competitorCount: 41 }) }
+				)
+			);
+
+			await run(retryUnknownComps(comps, vi.fn(), { expired: 'accept' }));
+			expect(comps[0].wcif).toMatchObject({ competitorCount: 40, staleFrom: READ_AT });
+
+			await run(retryUnknownComps(comps, vi.fn(), { expired: 'recheck' }));
+			expect(comps[0].wcif?.competitorCount).toBe(41);
+			expect(comps[0].wcif?.staleFrom).toBeUndefined();
+			expect(urls()).toEqual(['/api/wcif/CompA?stale=1', '/api/wcif/CompA']);
+		});
+
+		it('stay, with their age, when the recheck fails', async () => {
+			const comps = [oldComp('CompA')];
+			vi.mocked(fetch).mockImplementation(() => mockFetchFail(502));
+			await run(retryUnknownComps(comps, vi.fn(), { expired: 'recheck' }));
+			expect(comps[0].wcif).toMatchObject({ competitorCount: 10, staleFrom: READ_AT });
+		});
 	});
 });

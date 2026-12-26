@@ -27,6 +27,14 @@ interface StatusRow {
 }
 
 const statusMap: Record<string, StatusRow> = {
+	// Open by its dates, but the number of free places hasn't loaded yet.
+	'open-unchecked': {
+		label: 'OPEN OR FULL',
+		color: '#94a3b8',
+		deep: '#334155',
+		bg: 'bg-airline-slate',
+		dot: 'bg-airline-amber'
+	},
 	open: {
 		label: 'BOARDING',
 		color: '#22c55e',
@@ -85,20 +93,32 @@ function rowFor(status: RegistrationStatus | string | undefined, isCancelled: bo
 	return statusMap[status] ?? defaultRow;
 }
 
+/**
+ * Open and full depend on how many places were taken, so when that count is old
+ * (`staleFrom`) the label gives its age. The other statuses only depend on the clock.
+ */
+function labelFor(row: StatusRow, staleFrom?: string): string {
+	if (!staleFrom || (row !== statusMap.open && row !== statusMap.waitlist)) return row.label;
+	const hours = Math.floor((Date.now() - Date.parse(staleFrom)) / (60 * 60 * 1000));
+	return `${row.label} · ${hours}h ago`;
+}
+
 /** Get hex color + label for a registration status (used in Leaflet popups/markers). */
 export function getStatusHex(
 	status: RegistrationStatus | string | undefined,
-	isCancelled = false
+	isCancelled = false,
+	staleFrom?: string
 ): StatusDisplayHex {
-	const { label, color, deep } = rowFor(status, isCancelled);
-	return { label, color, deep };
+	const row = rowFor(status, isCancelled);
+	return { label: labelFor(row, staleFrom), color: row.color, deep: row.deep };
 }
 
 /** Get Tailwind classes + label for a registration status (used in Svelte components). */
 export function getStatusTailwind(
 	status: RegistrationStatus | string | undefined,
-	isCancelled = false
+	isCancelled = false,
+	staleFrom?: string
 ): StatusDisplayTailwind {
-	const { label, bg, dot } = rowFor(status, isCancelled);
-	return { label, color: bg, dot, text: 'text-white' };
+	const row = rowFor(status, isCancelled);
+	return { label: labelFor(row, staleFrom), color: row.bg, dot: row.dot, text: 'text-white' };
 }

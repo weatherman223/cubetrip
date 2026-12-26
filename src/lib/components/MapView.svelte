@@ -6,7 +6,9 @@
 	import type { EnrichedCompetition } from '$lib/server/wca/types';
 	import type { Airport, CompFlightData } from '$lib/types';
 	import { formatMoney } from '$lib/utils/currency';
+	import { getRegistrationStatus } from '$lib/utils/enrich-wcif';
 	import { getStatusHex } from '$lib/utils/status-display';
+	import { onScreen } from '$lib/utils/on-screen';
 	import { browser } from '$app/environment';
 
 	const CLUSTER_RADIUS = 50;
@@ -126,6 +128,7 @@
 			markersLayer = undefined;
 			superclusterIndex = undefined;
 			lastBoundsKey = '';
+			onScreen.clear();
 		};
 	});
 
@@ -287,8 +290,9 @@
 	function buildSinglePopupHtml(comp: EnrichedCompetition): string {
 		const travelInfo = getTravelLabel(comp);
 		const { label: statusLabel, deep: badgeColor } = getStatusHex(
-			comp.wcif?.registrationStatus,
-			comp.cancelled_at !== null
+			getRegistrationStatus(comp),
+			comp.cancelled_at !== null,
+			comp.registrationAnswer ? undefined : comp.wcif?.staleFrom
 		);
 		const safeUrl = safeHttpsUrl(comp.url);
 		const actionButtons = buildActionButtonsHtml(comp, false);
@@ -317,8 +321,9 @@
 			.map(({ properties: { comp } }) => {
 				const travelInfo = getTravelLabel(comp);
 				const { label: statusLabel, deep: badgeColor } = getStatusHex(
-					comp.wcif?.registrationStatus,
-					comp.cancelled_at !== null
+					getRegistrationStatus(comp),
+					comp.cancelled_at !== null,
+					comp.registrationAnswer ? undefined : comp.wcif?.staleFrom
 				);
 				const safeUrl = safeHttpsUrl(comp.url);
 				const actionButtons = buildActionButtonsHtml(comp, true);
@@ -544,7 +549,7 @@
 			const dist = distances.get(comp.id) ?? null;
 			const isDriveable = dist !== null && dist <= driveableRadius;
 			const hasFlight = !!flights.get(comp.id)?.primary;
-			const regStatus = comp.wcif?.registrationStatus;
+			const regStatus = getRegistrationStatus(comp);
 			const isCancelled = comp.cancelled_at !== null;
 			const isOpen = !isCancelled && (regStatus === 'open' || regStatus === 'on-the-spot');
 			const hasWaitlist = !isCancelled && regStatus === 'waitlist';
@@ -618,6 +623,12 @@
 		];
 		const zoom = Math.round(mapInstance.getZoom());
 		const visible = superclusterIndex.getClusters(bbox, zoom);
+
+		onScreen.clear();
+		// Past the last cluster zoom this gives every pin, also the ones inside a cluster
+		for (const feature of superclusterIndex.getClusters(bbox, CLUSTER_MAX_ZOOM + 1)) {
+			if (!isClusterFeature(feature)) onScreen.add(feature.properties.comp.id);
+		}
 
 		const nextKeys: Record<string, true> = Object.create(null);
 
@@ -711,8 +722,9 @@
 				let color: string;
 				let shape: MarkerShape;
 				if (colorMode === 'status') {
-					color = getStatusHex(comp.wcif?.registrationStatus, comp.cancelled_at !== null).color;
-					shape = statusShape(comp.wcif?.registrationStatus, comp.cancelled_at !== null);
+					const status = getRegistrationStatus(comp);
+					color = getStatusHex(status, comp.cancelled_at !== null).color;
+					shape = statusShape(status, comp.cancelled_at !== null);
 				} else {
 					color = '#94a3b8';
 					if (isDriveable) color = '#22c55e';

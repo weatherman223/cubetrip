@@ -57,6 +57,18 @@ describe('findNearestAirports', () => {
 		expect(second).toBe(first);
 	});
 
+	it('gives nearby venues their own list, whichever is looked up first', () => {
+		// Two Fürth venues 4 km apart, once in each order. The second pair is a copy
+		// shifted by a full turn of longitude, so nothing is shared with the first.
+		const iatas = (lat: number, lng: number) =>
+			findNearestAirports(lat, lng, 6).map((r) => r.airport.iata);
+		const a = iatas(50.080021, 11.556969);
+		const b = iatas(50.111984, 11.576578);
+		expect(a).not.toEqual(b);
+		expect(iatas(50.111984, 11.576578 + 360)).toEqual(b);
+		expect(iatas(50.080021, 11.556969 + 360)).toEqual(a);
+	});
+
 	it('distance values are positive and finite', () => {
 		const results = findNearestAirports(35.6762, 139.6503, 5);
 		for (const r of results) {

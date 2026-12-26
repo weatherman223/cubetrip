@@ -94,6 +94,23 @@ describe('encodeFlightSearch', () => {
 		expect(decoded.data).toHaveLength(2);
 	});
 
+	it('encodes several airports per side, and one airport exactly as before', () => {
+		const tfs = encodeFlightSearch('DEN,COS', 'LAX,SNA', '2027-01-08', '2027-01-11');
+		// Tag "j" (field 13) marks each origin and "r" (field 14) each destination.
+		const airports = [
+			...Buffer.from(tfs, 'base64')
+				.toString('latin1')
+				.matchAll(/([jr])[^A-Z]{3}([A-Z]{3})/g)
+		];
+		expect(airports.map(([, field, iata]) => (field === 'j' ? 'from ' : 'to ') + iata)).toEqual([
+			...['from DEN', 'from COS', 'to LAX', 'to SNA'],
+			...['from LAX', 'from SNA', 'to DEN', 'to COS']
+		]);
+		expect(encodeFlightSearch('DEN', 'LAX', '2027-01-08', '2027-01-11')).toBe(
+			'GhoSCjIwMjctMDEtMDhqBRIDREVOcgUSA0xBWBoaEgoyMDI3LTAxLTExagUSA0xBWHIFEgNERU5AAUgBmAEB'
+		);
+	});
+
 	it('return leg has origin/destination swapped', () => {
 		const result = encodeFlightSearch('DEN', 'LAX', '2025-08-01', '2025-08-05');
 		const decoded = decode(result);

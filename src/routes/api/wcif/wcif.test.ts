@@ -39,7 +39,9 @@ vi.mock('$lib/server/cache', () => {
 		deleteCache: vi.fn((key: string) => {
 			store.delete(key);
 		}),
-		TTL: { WCIF_FAILURE: 60 * 1000 },
+		getCacheEntry: vi.fn(() => null),
+		TTL: { WCIF: 2 * 60 * 60 * 1000, WCIF_FAILURE: 60 * 1000 },
+		MAX_STALE: { WCIF: 22 * 60 * 60 * 1000 },
 		__cacheStore: store
 	};
 });
@@ -174,5 +176,23 @@ describe('GET /api/wcif/:id', () => {
 		const withCustomHeader = await GET(event({ id: 'TestComp2025' }));
 		expect(withCustomHeader.status).toBe(429);
 		expect(withCustomHeader.headers.get('Retry-After')).toBe('42');
+	});
+
+	it('stale=1 returns expired details with the time they were read, even after a failed recheck', async () => {
+		const old = makeWCIF();
+		const store = (cacheModule as unknown as { __cacheStore: Map<string, unknown> }).__cacheStore;
+		store.set('wcif:fail:TestComp2025', true);
+		vi.mocked(cacheModule.getCacheEntry).mockReturnValue({
+			value: old,
+			expiresAt: Date.parse('2025-07-01T12:00:00Z')
+		});
+
+		const accepted = await GET(event({ id: 'TestComp2025' }, { stale: '1' }));
+		expect(await accepted.json()).toEqual({ wcif: old, staleFrom: '2025-07-01T10:00:00.000Z' });
+
+		// Asking for fresh details must not get the old ones.
+		const fresh = await GET(event({ id: 'TestComp2025' }));
+		expect(fresh.status).toBe(502);
+		vi.mocked(cacheModule.getCacheEntry).mockReturnValue(null);
 	});
 });

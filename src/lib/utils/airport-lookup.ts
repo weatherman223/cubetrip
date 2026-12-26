@@ -9,7 +9,9 @@ const lookupCache = new Map<string, { airport: Airport; distanceKm: number }[]>(
 const nearbyCache = new Map<string, Airport[]>();
 
 function cacheKey(lat: number, lng: number, count: number): string {
-	return `${lat.toFixed(1)},${lng.toFixed(1)},${count}`;
+	// Exact, unlike nearbyCache: with rounding, neighbours got the list of whichever was
+	// looked up first, so airports and fares depended on the order competitions load in.
+	return `${lat},${lng},${count}`;
 }
 
 /**
@@ -33,7 +35,7 @@ export function searchAirports(query: string, limit = 10): Airport[] {
 
 /**
  * Find the N nearest airports to a given coordinate, sorted by distance.
- * Results are memoized by rounded (lat, lng) to avoid redundant scans.
+ * Results are memoized by exact (lat, lng) to avoid redundant scans.
  */
 export function findNearestAirports(
 	lat: number,

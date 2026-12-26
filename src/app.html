@@ -5,6 +5,12 @@
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
 		<link rel="preconnect" href="https://fonts.googleapis.com" />
 		<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+		%sveltekit.head%
+	</head>
+	<body data-sveltekit-preload-data="hover">
+		<div style="display: contents">%sveltekit.body%</div>
+		<!-- Keep these last in <body>. In <head> they block first paint and every button until
+			both CDNs answer, and Safari blocks on links added by a script too. -->
 		<link
 			href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
 			rel="stylesheet"
@@ -15,9 +21,5 @@
 			integrity="sha256-BB8zw1VfYEczAaDH2Cp6bDXLQ7zWLYBtr+40qGZtLzM="
 			crossorigin="anonymous"
 		/>
-		%sveltekit.head%
-	</head>
-	<body data-sveltekit-preload-data="hover">
-		<div style="display: contents">%sveltekit.body%</div>
 	</body>
 </html>

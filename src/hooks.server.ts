@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Handle, HandleServerError } from '@sveltejs/kit';
+import { compressJson } from '$lib/server/compress';
 import { logger, runWithRequestId } from '$lib/server/logger';
 
 // --- Security headers (non-CSP — SvelteKit handles CSP via config) ---
@@ -22,7 +23,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 		return runWithRequestId(requestId, async () => {
 			logger.info({ method: event.request.method, path: event.url.pathname }, 'request');
 
-			const response = await resolve(event);
+			const response = await compressJson(event.request, await resolve(event));
 			response.headers.set('X-Request-Id', requestId);
 			setSecurityHeaders(response);
 			return response;

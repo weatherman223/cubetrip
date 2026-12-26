@@ -3,6 +3,7 @@ import type {
 	WCIFActivity,
 	EnrichedWCIF,
 	EnrichedCompetition,
+	RegistrationAnswer,
 	RegistrationStatus,
 	EventScheduleRound,
 	EventScheduleWindow
@@ -57,25 +58,79 @@ export function computeScheduleTimes(wcif: WCIFPublicData): {
 	return { start: earliest, end: latest };
 }
 
+function statusFromDates(
+	cancelledAt: string | null,
+	openTime: string,
+	closeTime: string
+): 'not-open-yet' | 'open' | 'closed' {
+	if (cancelledAt !== null) return 'closed';
+
+	const now = new Date();
+	const open = new Date(openTime);
+	if (now >= open && now <= new Date(closeTime)) return 'open';
+	return now < open ? 'not-open-yet' : 'closed';
+}
+
 export function computeRegistrationStatus(
 	cancelledAt: string | null,
 	wcif: WCIFPublicData
 ): RegistrationStatus {
-	if (cancelledAt !== null) return 'closed';
+	const { openTime, closeTime, onTheSpotRegistration } = wcif.registrationInfo;
+	const byDate = statusFromDates(cancelledAt, openTime, closeTime);
 
-	const now = new Date();
-	const open = new Date(wcif.registrationInfo.openTime);
-	const close = new Date(wcif.registrationInfo.closeTime);
-
-	if (now >= open && now <= close) {
-		if (wcif.competitorLimit !== null && wcif.competitorCount >= wcif.competitorLimit) {
-			return 'waitlist';
-		}
-		return 'open';
+	if (byDate === 'open') {
+		const full = wcif.competitorLimit !== null && wcif.competitorCount >= wcif.competitorLimit;
+		return full ? 'waitlist' : 'open';
 	}
-	if (now < open) return 'not-open-yet';
-	if (wcif.registrationInfo.onTheSpotRegistration) return 'on-the-spot';
-	return 'closed';
+	if (byDate === 'closed' && cancelledAt === null && onTheSpotRegistration) return 'on-the-spot';
+	return byDate;
+}
+
+// WCA keeps its answers this long, so one can be that old when we get it.
+const WCA_ANSWER_MAX_AGE_MS = 5 * 60 * 1000;
+
+function isNewerThan(wcif: EnrichedWCIF, answer: RegistrationAnswer): boolean {
+	// WCA's "full" includes paid registrations that aren't accepted yet, which the details
+	// don't count. So their "open" only overrules it once they are newer beyond doubt.
+	const notCounted = answer.status === 'waitlist' && wcif.registrationStatus === 'open';
+	const newerFrom = answer.fetchedAt + (notCounted ? WCA_ANSWER_MAX_AGE_MS : 0);
+	return (wcif.fetchedAt ?? 0) > newerFrom;
+}
+
+/**
+ * A competition's status from everything known about it. The newest answer from WCA counts:
+ * its details (`wcif`) or its status alone (`registrationAnswer`).
+ *
+ * Until either loads, the dates in WCA's list decide. The list can't tell open from full, so
+ * that is `open-unchecked`. Only details mention on-the-spot registration, so a `closed`
+ * competition can still become `on-the-spot`.
+ */
+export function getRegistrationStatus(
+	comp: Pick<
+		EnrichedCompetition,
+		'wcif' | 'registrationAnswer' | 'cancelled_at' | 'registration_open' | 'registration_close'
+	>
+): RegistrationStatus | 'open-unchecked' {
+	const { wcif, registrationAnswer } = comp;
+	// WCA's answer leaves out cancellations.
+	const answer = comp.cancelled_at === null ? registrationAnswer : undefined;
+	if (wcif && (!answer || isNewerThan(wcif, answer))) return wcif.registrationStatus;
+
+	const byDate = statusFromDates(
+		comp.cancelled_at,
+		comp.registration_open,
+		comp.registration_close
+	);
+	const fromList = byDate === 'open' ? 'open-unchecked' : byDate;
+	if (!answer) return fromList;
+
+	// Registration may have opened or closed since WCA worked this out.
+	const endsAt = Date.parse(
+		answer.status === 'not-open-yet' ? comp.registration_open : comp.registration_close
+	);
+	const ended = endsAt < Date.now() && endsAt > answer.fetchedAt - WCA_ANSWER_MAX_AGE_MS;
+	const status = ended ? fromList : answer.status;
+	return status === 'closed' && wcif?.onTheSpotRegistration ? 'on-the-spot' : status;
 }
 
 interface RoundAccumulator {
@@ -189,7 +244,8 @@ export function enrichWCIF(cancelledAt: string | null, wcif: WCIFPublicData): En
 		venueTimezone: wcif.schedule.venues[0]?.timezone ?? null,
 		baseEntryFee: wcif.registrationInfo?.baseEntryFee ?? null,
 		currencyCode: wcif.registrationInfo?.currencyCode ?? null,
-		eventSchedules: computeEventSchedules(wcif)
+		eventSchedules: computeEventSchedules(wcif),
+		fetchedAt: wcif.fetchedAt
 	};
 }
 

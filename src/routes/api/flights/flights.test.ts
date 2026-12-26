@@ -17,6 +17,7 @@ vi.mock('$lib/server/flights', () => ({
 
 vi.mock('$lib/server/cache', () => ({
 	getCache: vi.fn(() => null),
+	getCacheEntry: vi.fn(() => null),
 	setCache: vi.fn(),
 	deleteCache: vi.fn(),
 	TTL: {
@@ -25,7 +26,8 @@ vi.mock('$lib/server/cache', () => ({
 		FLIGHTS: 43200000,
 		FLIGHTS_EMPTY: 7200000,
 		FLIGHT_FAILURE: 300000
-	}
+	},
+	MAX_STALE: { FLIGHTS_EMPTY: 36000000 }
 }));
 
 vi.mock('$lib/server/cache/coalesce', () => ({
@@ -49,7 +51,7 @@ vi.mock('$lib/server/flights/request-queue', () => {
 
 import { GET } from './+server';
 import { flightProvider } from '$lib/server/flights';
-import { getCache, setCache, deleteCache, TTL } from '$lib/server/cache';
+import { getCache, getCacheEntry, setCache, deleteCache, TTL } from '$lib/server/cache';
 import { withCoalesce } from '$lib/server/cache/coalesce';
 import { encodeFlightSearch, buildFlightsUrl } from '$lib/server/flights/protobuf-encoder';
 import { QueueFullError } from '$lib/server/flights/request-queue';
@@ -68,6 +70,7 @@ describe('GET /api/flights', () => {
 		vi.useFakeTimers({ now: new Date('2025-07-01T00:00:00Z') });
 		vi.mocked(flightProvider.searchFlights).mockReset();
 		vi.mocked(getCache).mockReset().mockReturnValue(null);
+		vi.mocked(getCacheEntry).mockReset().mockReturnValue(null);
 		vi.mocked(setCache).mockReset();
 		vi.mocked(deleteCache).mockReset();
 		vi.mocked(withCoalesce).mockClear();
@@ -215,6 +218,60 @@ describe('GET /api/flights', () => {
 			true,
 			TTL.FLIGHTS_EMPTY
 		);
+	});
+
+	it('caches a combined search under its whole list, never under a single route', async () => {
+		const params = { ...validParams, origin: 'DEN,COS', destination: 'LAX,SNA' };
+		const answer = { flights: [], fetchedAt: '2025-07-01T00:00:00Z' };
+		vi.mocked(flightProvider.searchFlights).mockResolvedValueOnce(answer);
+		expect((await GET(event(params))).status).toBe(200);
+		vi.mocked(flightProvider.searchFlights).mockRejectedValueOnce(new Error('held'));
+		expect((await GET(event(params))).status).toBe(503);
+
+		const suffix = 'DEN,COS:LAX,SNA:2025-08-01:2025-08-05';
+		expect(vi.mocked(setCache).mock.calls.map(([key]) => key)).toEqual([
+			`flights:empty:${suffix}`,
+			`flights:fail:${suffix}`
+		]);
+	});
+
+	it.each([
+		['a wrong fare', { flights: [{ origin: 'DEN', destination: 'LAX', price: 1 }] }],
+		['no flights', { flights: [] }],
+		['a refusal', new Error('held')]
+	])('never lets %s on a combined page answer for one route', async (_, page) => {
+		const cache = new Map<string, unknown>();
+		vi.mocked(getCache).mockImplementation((key) => (cache.get(key) ?? null) as never);
+		vi.mocked(setCache).mockImplementation((key, value) => void cache.set(key, value));
+		vi.mocked(deleteCache).mockImplementation((key) => void cache.delete(key));
+		const own = { flights: [{ origin: 'DEN', destination: 'LAX', price: 300 }] };
+		vi.mocked(flightProvider.searchFlights).mockImplementation(async (_, destination) => {
+			if (!destination.includes(',')) return own as never;
+			if (page instanceof Error) throw page;
+			return page as never;
+		});
+		const combined = { ...validParams, destination: 'LAX,SNA' };
+
+		await GET(event(combined));
+		expect((await (await GET(event(validParams))).json()).flights).toEqual(own.flights);
+		await GET(event(combined));
+		expect((await (await GET(event(validParams))).json()).flights).toEqual(own.flights);
+		// Each was looked up once and then came from its own entry.
+		expect(flightProvider.searchFlights).toHaveBeenCalledTimes(2);
+	});
+
+	it('accepts several airports only in a round trip, up to 7 per side', async () => {
+		const list = 'LAX,SNA,BUR,LGB,ONT,PSP,SAN,SFO';
+		const { returnDate, ...oneWay } = validParams;
+		expect(returnDate).toBeDefined();
+		for (const params of [
+			{ ...oneWay, destination: 'LAX,SNA' },
+			{ ...validParams, destination: list },
+			{ ...validParams, destination: 'LAX,' }
+		]) {
+			expect((await GET(event(params))).status).toBe(400);
+		}
+		expect(flightProvider.searchFlights).not.toHaveBeenCalled();
 	});
 
 	it('always includes fallbackUrl in response body', async () => {
@@ -545,6 +602,14 @@ describe('GET /api/flights', () => {
 		expect(new Set(keys).size).toBe(variants.length);
 	});
 
+	it('never scrapes with cached=only', async () => {
+		const response = await GET(event({ ...validParams, cached: 'only' }));
+		expect(response.status).toBe(504);
+		expect((await response.json()).code).toBe('NOT_CACHED');
+		expect(flightProvider.searchFlights).not.toHaveBeenCalled();
+		expect(setCache).not.toHaveBeenCalled();
+	});
+
 	it('returns 400 for invalid outboundSegments cases', async () => {
 		const badCases: Array<Record<string, string>> = [
 			{
@@ -590,5 +655,55 @@ describe('GET /api/flights', () => {
 			const body = await res.json();
 			expect(body.code).toBe('INVALID_PARAMETER');
 		}
+	});
+
+	describe('expired answers', () => {
+		const SUFFIX = 'DEN:LAX:2025-08-01:2025-08-05';
+		/** Rows that expired an hour ago, for whatever key is asked for. */
+		const expireRows = (...keys: string[]) =>
+			vi
+				.mocked(getCacheEntry)
+				.mockImplementation((key: string) =>
+					keys.includes(key) ? { value: true as never, expiresAt: Date.now() - 3600_000 } : null
+				);
+
+		beforeEach(() => {
+			vi.mocked(flightProvider.searchFlights).mockResolvedValue({
+				flights: [{ price: 300 } as never],
+				fetchedAt: '2025-07-01T00:00:00Z'
+			});
+		});
+
+		it('stale=1 returns an expired "no flights" with its real age, even after a failed recheck', async () => {
+			expireRows(`flights:empty:${SUFFIX}`);
+			vi.mocked(getCache).mockImplementation((key: string) =>
+				key === `flights:fail:${SUFFIX}` ? (true as never) : null
+			);
+
+			const res = await GET(event({ ...validParams, stale: '1' }));
+			expect(res.status).toBe(200);
+			expect(await res.json()).toMatchObject({
+				flights: [],
+				stale: true,
+				fetchedAt: '2025-06-30T21:00:00.000Z', // 2h to live, expired 1h ago
+				fallbackUrl: expect.any(String)
+			});
+			expect(flightProvider.searchFlights).not.toHaveBeenCalled();
+		});
+
+		it('stale=1 never returns an expired fare', async () => {
+			expireRows(`flights:${SUFFIX}`);
+			const body = await (await GET(event({ ...validParams, stale: '1' }))).json();
+			expect(body.stale).toBeUndefined();
+			expect(body.flights).toEqual([{ price: 300 }]);
+			expect(flightProvider.searchFlights).toHaveBeenCalledOnce();
+		});
+
+		it('asks Google when stale=1 is missing', async () => {
+			expireRows(`flights:empty:${SUFFIX}`);
+			const body = await (await GET(event(validParams))).json();
+			expect(body.stale).toBeUndefined();
+			expect(flightProvider.searchFlights).toHaveBeenCalledOnce();
+		});
 	});
 });

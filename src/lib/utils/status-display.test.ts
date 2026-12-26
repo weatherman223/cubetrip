@@ -14,6 +14,12 @@ describe('getStatusHex', () => {
 		});
 	});
 
+	it('does not claim free places before they are checked', () => {
+		const { label, color } = getStatusHex('open-unchecked');
+		expect(label).toBe('OPEN OR FULL');
+		expect(color).not.toBe(getStatusHex('open').color);
+	});
+
 	it('maps waitlist → WAITLIST amber', () => {
 		expect(getStatusHex('waitlist')).toEqual({
 			label: 'WAITLIST',
@@ -70,6 +76,7 @@ describe('getStatusHex', () => {
 			return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
 		};
 		for (const status of [
+			'open-unchecked',
 			'open',
 			'on-the-spot',
 			'waitlist',
@@ -150,5 +157,21 @@ describe('getStatusTailwind', () => {
 
 	it('returns default for unknown value', () => {
 		expect(getStatusTailwind('garbage').label).toBe('CHECKING STATUS');
+	});
+});
+
+describe('statuses based on an old number of places taken', () => {
+	const threeHoursAgo = () => new Date(Date.now() - 3.5 * 60 * 60 * 1000).toISOString();
+
+	it('gives the age of open and full', () => {
+		expect(getStatusTailwind('open', false, threeHoursAgo()).label).toBe('BOARDING · 3h ago');
+		expect(getStatusHex('waitlist', false, threeHoursAgo()).label).toBe('WAITLIST · 3h ago');
+	});
+
+	it('leaves statuses alone that only depend on the clock', () => {
+		for (const status of ['closed', 'not-open-yet', 'on-the-spot']) {
+			expect(getStatusHex(status, false, threeHoursAgo())).toEqual(getStatusHex(status));
+		}
+		expect(getStatusHex('open', true, threeHoursAgo()).label).toBe('CANCELLED');
 	});
 });

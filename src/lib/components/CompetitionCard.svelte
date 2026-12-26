@@ -4,6 +4,7 @@
 	import type { FailedAirportProbe } from '$lib/types';
 	import { formatMoney, formatMinorCurrency } from '$lib/utils/currency';
 	import { EVENT_NAMES } from '$lib/utils/events';
+	import { getRegistrationStatus } from '$lib/utils/enrich-wcif';
 	import { getStatusTailwind } from '$lib/utils/status-display';
 	import EventIcon from './EventIcon.svelte';
 
@@ -13,12 +14,14 @@
 		isDriveable = false,
 		unit = 'miles',
 		cheapestFlight = null,
+		firstPrice = null,
 		flightFetchedAt = null,
 		flightDaysBefore = null,
 		cheaperAltFlight = null,
 		cheaperFromAltFlight = null,
 		flightFallbackUrl = null,
 		flightLoading = false,
+		statusLoading = false,
 		flightDayProgress = null,
 		hasConflict = false,
 		nearestAirportIata = null,
@@ -44,12 +47,15 @@
 		isDriveable?: boolean;
 		unit?: string;
 		cheapestFlight?: FlightResult | null;
+		/** A real fare, but not the final answer. Shown only while there is no cheapestFlight. */
+		firstPrice?: FlightResult | null;
 		flightFetchedAt?: string | null;
 		flightDaysBefore?: number | null;
 		cheaperAltFlight?: FlightResult | null;
 		cheaperFromAltFlight?: FlightResult | null;
 		flightFallbackUrl?: string | null;
 		flightLoading?: boolean;
+		statusLoading?: boolean;
 		flightDayProgress?: { daysCompleted: number; totalDays: number } | null;
 		hasConflict?: boolean;
 		nearestAirportIata?: string | null;
@@ -95,7 +101,7 @@
 	}
 
 	const statusConfig = $derived(
-		getStatusTailwind(competition.wcif?.registrationStatus, isCancelled)
+		getStatusTailwind(getRegistrationStatus(competition), isCancelled, competition.wcif?.staleFrom)
 	);
 
 	const competitorLimit = $derived(
@@ -121,6 +127,11 @@
 		Boolean(nearestAirportIata && failedDestinations.includes(nearestAirportIata))
 	);
 	const isRefreshing = $derived(refreshStatus === 'wcif' || refreshStatus === 'flights');
+	// Pulse only while a missing status is really on its way: one endless animation
+	// is enough to keep an idle tab drawing every frame.
+	const isStatusPending = $derived(
+		competition.wcif === null && !isCancelled && (statusLoading || refreshStatus === 'wcif')
+	);
 
 	function isEventExcluded(eventId: string): boolean {
 		if (excludedEvents.includes(eventId)) return true;
@@ -128,6 +139,16 @@
 		return false;
 	}
 </script>
+
+{#snippet firstPriceLines(flight: FlightResult)}
+	<p class="font-mono text-lg font-bold text-slate-500">
+		{formatMoney(flight.price, currency)}
+		{#if flightLoading}<span class="text-[9px] font-semibold tracking-wider">SO FAR</span>{/if}
+	</p>
+	<p class="font-mono text-[9px] font-semibold text-slate-500">
+		{flight.origin} → {flight.destination}
+	</p>
+{/snippet}
 
 <article
 	class="group relative overflow-hidden rounded-xl shadow-lg transition-all duration-300 hover:shadow-xl {isDriveable
@@ -161,7 +182,10 @@
 				</div>
 				<!-- Status + bookmark + refresh -->
 				<div class="mt-1 flex items-center gap-2">
-					<span class="status-dot inline-block h-2 w-2 rounded-full {statusConfig.dot}"></span>
+					<span
+						class="status-dot inline-block h-2 w-2 rounded-full {statusConfig.dot}"
+						class:pending={isStatusPending}
+					></span>
 					<span class="font-mono text-[9px] tracking-wider text-slate-400"
 						>{statusConfig.label}</span
 					>
@@ -236,7 +260,9 @@
 						{/if}
 					</p>
 					{#if dataFetchedAt}
-						<p class="text-[8px] text-slate-400">Updated {timeAgo(dataFetchedAt)}</p>
+						<p class="text-[8px] text-slate-400">
+							Updated {timeAgo(competition.wcif?.staleFrom ?? dataFetchedAt)}
+						</p>
 					{/if}
 				</div>
 				<div>
@@ -473,9 +499,16 @@
 					</div>
 				{:else if flightLoading && !isDriveable}
 					<div class="text-center">
+						{#if firstPrice}{@render firstPriceLines(firstPrice)}{/if}
 						<span class="fare-dot mr-1 inline-block h-1.5 w-1.5 rounded-full bg-airline-amber"
 						></span>
-						<p class="font-mono text-[9px] tracking-wider text-airline-amber/70">SEARCHING FARES</p>
+						<p
+							class="font-mono text-[9px] tracking-wider {firstPrice
+								? 'text-airline-amber-dark'
+								: 'text-airline-amber/70'}"
+						>
+							{firstPrice ? 'STILL CHECKING' : 'SEARCHING FARES'}
+						</p>
 						{#if flightDayProgress && flightDayProgress.totalDays > 1}
 							<p class="mt-0.5 font-mono text-[8px] tracking-wider text-slate-400">
 								DAY {flightDayProgress.daysCompleted} OF {flightDayProgress.totalDays}
@@ -484,6 +517,12 @@
 					</div>
 				{:else if !isDriveable && !cheapestFlight && (flightFallbackUrl || failedDestinations.length > 0)}
 					<div class="text-center">
+						{#if firstPrice}
+							{@render firstPriceLines(firstPrice)}
+							<p class="mb-1 font-mono text-[9px] tracking-wider text-airline-amber-dark">
+								NOT CONFIRMED
+							</p>
+						{/if}
 						{#if failedDestinations.length > 0}
 							<p class="font-mono text-[8px] font-semibold text-airline-amber-dark">
 								⚠ {failedDestinations.slice(0, 3).join(', ')}{failedDestinations.length > 3
@@ -509,7 +548,7 @@
 							{:else}
 								<p class="mb-1 text-[8px] text-slate-500">Manually refresh to retry</p>
 							{/if}
-						{:else}
+						{:else if !firstPrice}
 							<p class="mb-1 text-[9px] text-slate-400">Prices unavailable</p>
 						{/if}
 						{#if flightFallbackUrl}
@@ -593,7 +632,7 @@
 			opacity: 0.4;
 		}
 	}
-	.status-dot {
+	.status-dot.pending {
 		animation: pulse-dot 2s ease-in-out infinite;
 	}
 	.fare-dot {

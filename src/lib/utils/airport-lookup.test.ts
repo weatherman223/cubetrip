@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { findNearestAirports, findNearbyAirports, searchAirports } from './airport-lookup';
+import { haversine } from './distance';
+import airports from '$lib/data/airports.json';
 
 describe('searchAirports', () => {
 	it('exact IATA match ranks first, case-insensitive', () => {
@@ -50,11 +52,47 @@ describe('findNearestAirports', () => {
 		}
 	});
 
+	it('matches sorting every airport by distance, anywhere on Earth', () => {
+		const spots: Array<[number, number]> = [
+			[90, 0],
+			[-90, 45],
+			[0, 180],
+			[0, -180],
+			[-17.75, 179.95]
+		];
+		for (let i = 0; i < 100; i++)
+			spots.push([((i * 37) % 170) - 85.05, ((i * 101) % 360) - 179.95]);
+		// Next to and exactly at airports, where distances are tiny or zero.
+		for (let i = 0; i < 4000; i += 400) {
+			spots.push([airports[i].latitude, airports[i].longitude]);
+		}
+		for (const [lat, lng] of spots) {
+			const sorted = airports
+				.map((a) => ({ iata: a.iata, km: haversine(lat, lng, a.latitude, a.longitude) }))
+				.sort((a, b) => a.km - b.km)
+				.slice(0, 20);
+			const found = findNearestAirports(lat, lng, 20);
+			expect(found.map((f) => ({ iata: f.airport.iata, km: f.distanceKm }))).toEqual(sorted);
+		}
+	});
+
 	it('memoization: calling with same coords returns same reference', () => {
 		const first = findNearestAirports(51.5, -0.1, 2);
 		const second = findNearestAirports(51.5, -0.1, 2);
 		// toBe checks referential identity, not structural equality
 		expect(second).toBe(first);
+	});
+
+	it('gives nearby venues their own list, whichever is looked up first', () => {
+		// Two Fürth venues 4 km apart, once in each order. The second pair is a copy
+		// shifted by a full turn of longitude, so nothing is shared with the first.
+		const iatas = (lat: number, lng: number) =>
+			findNearestAirports(lat, lng, 6).map((r) => r.airport.iata);
+		const a = iatas(50.080021, 11.556969);
+		const b = iatas(50.111984, 11.576578);
+		expect(a).not.toEqual(b);
+		expect(iatas(50.111984, 11.576578 + 360)).toEqual(b);
+		expect(iatas(50.080021, 11.556969 + 360)).toEqual(a);
 	});
 
 	it('distance values are positive and finite', () => {

@@ -4,12 +4,26 @@ import { haversine } from './distance';
 
 const airportList = airports as Airport[];
 
+// Airport positions as points on a unit sphere: x, y, z for each airport in turn.
+// Straight-line distance between points ranks airports exactly like great-circle
+// distance does, without any trigonometry per airport.
+const airportPoints = new Float64Array(airportList.length * 3);
+airportList.forEach((a, i) => airportPoints.set(toPoint(a.latitude, a.longitude), i * 3));
+
+function toPoint(lat: number, lng: number): [number, number, number] {
+	const phi = (lat * Math.PI) / 180;
+	const lambda = (lng * Math.PI) / 180;
+	return [Math.cos(phi) * Math.cos(lambda), Math.cos(phi) * Math.sin(lambda), Math.sin(phi)];
+}
+
 // Memoize by rounded coordinates — competitions in the same area share results
 const lookupCache = new Map<string, { airport: Airport; distanceKm: number }[]>();
 const nearbyCache = new Map<string, Airport[]>();
 
 function cacheKey(lat: number, lng: number, count: number): string {
-	return `${lat.toFixed(1)},${lng.toFixed(1)},${count}`;
+	// Exact, unlike nearbyCache: with rounding, neighbours got the list of whichever was
+	// looked up first, so airports and fares depended on the order competitions load in.
+	return `${lat},${lng},${count}`;
 }
 
 /**
@@ -33,7 +47,7 @@ export function searchAirports(query: string, limit = 10): Airport[] {
 
 /**
  * Find the N nearest airports to a given coordinate, sorted by distance.
- * Results are memoized by rounded (lat, lng) to avoid redundant scans.
+ * Results are memoized by exact (lat, lng) to avoid redundant scans.
  */
 export function findNearestAirports(
 	lat: number,
@@ -44,12 +58,30 @@ export function findNearestAirports(
 	const cached = lookupCache.get(key);
 	if (cached) return cached;
 
-	const withDist = airportList.map((a) => ({
-		airport: a,
-		distanceKm: haversine(lat, lng, a.latitude, a.longitude)
+	// Keep only the closest `count` while scanning. Sorting all 4,000 airports instead
+	// took over 1ms, for every competition in a search.
+	const [x, y, z] = toPoint(lat, lng);
+	const closest: number[] = [];
+	const gaps: number[] = [];
+	for (let i = 0; i < airportList.length; i++) {
+		const dx = airportPoints[i * 3] - x;
+		const dy = airportPoints[i * 3 + 1] - y;
+		const dz = airportPoints[i * 3 + 2] - z;
+		const gap = dx * dx + dy * dy + dz * dz;
+		if (closest.length === count && !(gap < gaps[count - 1])) continue;
+		let at = closest.length;
+		while (at > 0 && gap < gaps[at - 1]) at--;
+		closest.splice(at, 0, i);
+		gaps.splice(at, 0, gap);
+		if (closest.length > count) {
+			closest.pop();
+			gaps.pop();
+		}
+	}
+	const result = closest.map((i) => ({
+		airport: airportList[i],
+		distanceKm: haversine(lat, lng, airportList[i].latitude, airportList[i].longitude)
 	}));
-	withDist.sort((a, b) => a.distanceKm - b.distanceKm);
-	const result = withDist.slice(0, count);
 
 	lookupCache.set(key, result);
 	return result;

@@ -27,5 +27,11 @@
 		</svg>
 	</span>
 {:else}
-	<span class="cubing-icon event-{eventId} {className}" title={label} aria-label={label}></span>
+	<!-- The glyph comes from the CDN stylesheet, which can arrive after first paint.
+		Every glyph is 1em wide, so hold that box and nothing moves when it lands. -->
+	<span
+		class="cubing-icon event-{eventId} inline-block min-h-[1lh] w-[1em] {className}"
+		title={label}
+		aria-label={label}
+	></span>
 {/if}

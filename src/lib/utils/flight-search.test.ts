@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { CompFlightData } from '$lib/types';
+import type { FlightResult } from '$lib/server/flights/types';
 import { makeEnrichedCompetition, makeFlightResult } from '$lib/test-utils/fixtures';
 
 vi.mock('./airport-lookup', () => ({
@@ -233,12 +234,14 @@ import {
 	searchFlightsForComp,
 	fetchFlightsForCompetitions,
 	isFlightLate,
+	isDayOverEverywhere,
 	computeTargetReturnDate,
 	selectFilteredFlight,
 	fetchReturnFlights,
 	filterCatchableReturnFlights,
 	retryFailedAirportsForComp,
-	resolveOutboundSegments
+	resolveOutboundSegments,
+	type FlightSearchOptions
 } from './flight-search';
 import { findNearestAirports } from './airport-lookup';
 
@@ -252,6 +255,15 @@ function makeFetchResponse(flights: ReturnType<typeof makeFlightResult>[], fallb
 		})
 	} as unknown as Response;
 }
+
+// Before the dates in every fixture, so that no departure day counts as over.
+beforeEach(() => {
+	vi.useFakeTimers({ now: new Date('2025-08-01T00:00:00Z'), toFake: ['Date'] });
+});
+
+afterEach(() => {
+	vi.useRealTimers();
+});
 
 describe('shiftDate', () => {
 	it('normal subtract: 2025-06-15 - 1 = 2025-06-14', () => {
@@ -2597,8 +2609,11 @@ describe('fetchFlightsForCompetitions', () => {
 
 		const controller = new AbortController();
 		const pending: Array<{ reject: (err: unknown) => void }> = [];
+		const routeLookups = () =>
+			vi.mocked(global.fetch).mock.calls.filter(([url]) => url !== '/api/flights/cached');
 
-		global.fetch = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+		global.fetch = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+			if (url === '/api/flights/cached') return Promise.resolve({ ok: false } as Response);
 			return new Promise<Response>((_resolve, reject) => {
 				const entry = { reject };
 				pending.push(entry);
@@ -2651,23 +2666,237 @@ describe('fetchFlightsForCompetitions', () => {
 
 		// Wait for the initial pool of 5 workers to issue their fetches.
 		await new Promise((r) => setTimeout(r, 0));
-		expect(global.fetch).toHaveBeenCalledTimes(5);
+		expect(routeLookups()).toHaveLength(5);
 
 		controller.abort();
 		const result = await searchPromise;
 
 		// Remaining 5 priority comps and the deferred comp were never started.
-		expect(global.fetch).toHaveBeenCalledTimes(5);
+		expect(routeLookups()).toHaveLength(5);
 		expect(onUpdate).not.toHaveBeenCalled();
 		expect(result.size).toBe(0);
 		// Abort did not emit bogus 'error' route events.
 		expect(routeEvents).not.toContain('error');
 	});
 
+	describe('with flights already cached on the server', () => {
+		const makeComps = (n: number) =>
+			Array.from({ length: n }, (_, i) => makeEnrichedCompetition({ id: `Comp${i}` }));
+		const batchUrl = '/api/flights/cached';
+		const routeLookups = () =>
+			vi
+				.mocked(global.fetch)
+				.mock.calls.map(([url]) => String(url))
+				.filter((url) => url !== batchUrl);
+
+		/** Serves flights for every route, from the batch when `isCached` says so. */
+		function serve(isCached: (destination: string) => boolean, batchStatus = 200) {
+			const fares: Record<string, number> = { LAX: 200, SFO: 150 };
+			const answer = (origin: string, destination: string) => ({
+				flights: [makeFlightResult({ origin, destination, price: fares[destination] })],
+				fetchedAt: '2025-08-14T00:00:00Z',
+				fallbackUrl: `https://google.test/${origin}-${destination}`,
+				pricingMode: 'round-trip-total'
+			});
+			global.fetch = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+				if (url !== batchUrl) {
+					const p = new URL(String(url), 'http://localhost').searchParams;
+					return new Response(JSON.stringify(answer(p.get('origin')!, p.get('destination')!)));
+				}
+				const { origins, firstDay, lastDay, trips } = JSON.parse(init!.body as string);
+				const answers = [];
+				for (const trip of trips)
+					for (const origin of origins)
+						for (const airport of trip.airports.filter(isCached))
+							for (let day = firstDay; day <= lastDay; day++)
+								answers.push({
+									route: `${origin}:${airport}:${shiftDate(trip.startDate, -day)}:${trip.returnDate}`,
+									status: 200,
+									body: answer(origin, airport),
+									expiresInMs: 60_000
+								});
+				return new Response(JSON.stringify({ answers }), { status: batchStatus });
+			});
+		}
+
+		function search(comps: ReturnType<typeof makeComps>, days = 3) {
+			const onUpdate = vi.fn();
+			const onDayProgress = vi.fn();
+			const onRouteEvent = vi.fn();
+			const distances = new Map(comps.map((c) => [c.id, 2000]));
+			const done = fetchFlightsForCompetitions(
+				comps,
+				['DEN'],
+				distances,
+				500,
+				onUpdate,
+				days,
+				onDayProgress,
+				false,
+				onRouteEvent
+			);
+			return { done, onUpdate, onDayProgress, onRouteEvent };
+		}
+
+		it('finds the same flights without a single route lookup', async () => {
+			const comps = makeComps(30);
+			serve(() => false);
+			const expected = await search(comps).done;
+			expect(routeLookups().length).toBeGreaterThan(0);
+
+			serve(() => true);
+			const { done, onRouteEvent, onDayProgress } = search(comps);
+			expect(await done).toEqual(expected);
+			expect(routeLookups()).toEqual([]);
+			// The live feed and day counters only follow lookups that take time.
+			expect(onRouteEvent).not.toHaveBeenCalled();
+			expect(onDayProgress).not.toHaveBeenCalled();
+		});
+
+		it('shows them a few competitions at a time, with a pause in between', async () => {
+			serve(() => true);
+			const { done, onUpdate } = search(makeComps(60));
+			const sizes: number[] = [];
+			let paused = true;
+			onUpdate.mockImplementation((flights: Map<string, unknown>) => {
+				expect(paused).toBe(true);
+				paused = false;
+				setTimeout(() => (paused = true));
+				sizes.push(flights.size - (sizes.length ? sizes.reduce((a, b) => a + b) : 0));
+			});
+			const result = await done;
+			expect(result.size).toBe(60);
+			expect(sizes.reduce((a, b) => a + b)).toBe(60);
+			expect(sizes.length).toBeLessThan(10);
+			expect(Math.max(...sizes)).toBeLessThan(30);
+		});
+
+		it('asks for competitions in screen order when the search is given one', async () => {
+			serve(() => true);
+			const comps = makeComps(3);
+			comps.forEach((c, i) => (c.start_date = `2025-08-1${i}`));
+			const rank = new Map(comps.map((c, i) => [c.id, -i]));
+			const options = { getRank: () => rank } as Parameters<typeof fetchFlightsForCompetitions>[10];
+			const distances = new Map(comps.map((c) => [c.id, 2000]));
+			await fetchFlightsForCompetitions(
+				comps,
+				['DEN'],
+				distances,
+				500,
+				vi.fn(),
+				3,
+				undefined,
+				false,
+				undefined,
+				undefined,
+				options
+			);
+			const [, init] = vi.mocked(global.fetch).mock.calls[0];
+			const { trips } = JSON.parse(init!.body as string);
+			// The competition being searched always comes first, then the order on screen.
+			const dates = trips.map((t: { startDate: string }) => t.startDate);
+			expect(dates.slice(1)).toEqual([...dates.slice(1)].sort().reverse());
+		});
+
+		it('does not pause in a hidden tab, where timers are slowed down', async () => {
+			vi.stubGlobal('document', { hidden: true });
+			try {
+				serve(() => true);
+				const { done, onUpdate } = search(makeComps(40));
+				expect((await done).size).toBe(40);
+				expect(onUpdate).toHaveBeenCalledTimes(1);
+			} finally {
+				vi.unstubAllGlobals();
+			}
+		});
+
+		it('looks up only the routes that are not cached', async () => {
+			serve((airport) => airport === 'LAX');
+			const { done, onUpdate } = search(makeComps(1), 2);
+			const flight = (await done).get('Comp0');
+			expect(flight?.primary?.flight.destination).toBe('LAX');
+			expect(flight?.cheaperAlt?.flight.destination).toBe('SFO');
+			expect(routeLookups()).toHaveLength(2);
+			expect(routeLookups().every((url) => url.includes('destination=SFO'))).toBe(true);
+			expect(onUpdate).toHaveBeenCalledTimes(1);
+		});
+
+		it('looks up every route that an answer cut short left out', async () => {
+			const comps = makeComps(3).map((c, i) => ({ ...c, start_date: `2025-08-1${5 + i}` }));
+			serve(() => false);
+			const expected = await search(comps).done;
+			const allRoutes = routeLookups();
+
+			serve(() => true);
+			const complete = global.fetch;
+			let kept: string[] = [];
+			global.fetch = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+				const res = await complete(url, init);
+				if (url !== batchUrl) return res;
+				const { answers } = await res.json();
+				const part = answers.slice(0, Math.floor(answers.length / 3));
+				kept = part.map((a: { route: string }) => a.route);
+				return new Response(JSON.stringify({ answers: part }));
+			});
+			expect(await search(comps).done).toEqual(expected);
+			const wasLeftOut = (url: string) => {
+				const p = new URL(url, 'http://localhost').searchParams;
+				const route = ['origin', 'destination', 'departDate', 'returnDate'].map((k) => p.get(k));
+				return !kept.includes(route.join(':'));
+			};
+			const leftOut = allRoutes.filter(wasLeftOut);
+			expect(leftOut.length).toBeGreaterThan(0);
+			expect(leftOut.length).toBeLessThan(allRoutes.length);
+			expect(routeLookups().sort()).toEqual(leftOut.sort());
+		});
+
+		it('falls back to looking up every route when the batch fails', async () => {
+			const comps = makeComps(3);
+			serve(() => false);
+			const expected = await search(comps).done;
+			const lookups = routeLookups().length;
+
+			serve(() => true, 500);
+			expect(await search(comps).done).toEqual(expected);
+			expect(routeLookups()).toHaveLength(lookups);
+		});
+
+		it('reports a cached failure like a failed lookup', async () => {
+			global.fetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+				const [trip] = JSON.parse(init!.body as string).trips;
+				const answers = ['LAX', 'SFO'].map((airport) => ({
+					route: `DEN:${airport}:${shiftDate(trip.startDate, -1)}:${trip.returnDate}`,
+					status: 503,
+					body: { error: 'x', fallbackUrl: `https://google.test/${airport}` },
+					expiresInMs: 60_000
+				}));
+				return new Response(JSON.stringify({ answers }));
+			});
+			const flight = (await search(makeComps(1), 1).done).get('Comp0');
+			expect(flight?.primary).toBeNull();
+			expect(flight?.fallbackUrl).toBe('https://google.test/LAX');
+			expect(flight?.failedAirports?.map((f) => f.destination)).toEqual(['LAX', 'SFO']);
+			expect(routeLookups()).toEqual([]);
+		});
+
+		it('refreshing one competition skips the cache and wins over an earlier batch', async () => {
+			const [comp] = makeComps(1);
+			const cachedFlights = { ready: vi.fn(), get: vi.fn() };
+			serve(() => true);
+			await searchFlightsForComp(comp, ['DEN'], 1, true, undefined, undefined, undefined, {
+				cachedFlights
+			});
+			expect(cachedFlights.get).not.toHaveBeenCalled();
+			expect(routeLookups().length).toBeGreaterThan(0);
+			expect(routeLookups().every((url) => url.includes('nocache=1'))).toBe(true);
+		});
+	});
+
 	describe('while WCIF details are still loading', () => {
 		const details = (
-			registrationStatus: 'open' | 'closed',
-			scheduleEndTime: string | null = null
+			registrationStatus: 'open' | 'closed' | 'on-the-spot',
+			scheduleEndTime: string | null = null,
+			staleFrom?: string
 		) => ({
 			onTheSpotRegistration: false,
 			competitorLimit: 100,
@@ -2675,7 +2904,8 @@ describe('fetchFlightsForCompetitions', () => {
 			registrationStatus,
 			scheduleStartTime: null,
 			scheduleEndTime,
-			venueTimezone: null
+			venueTimezone: null,
+			staleFrom
 		});
 		const comp = (id: string, wcif: ReturnType<typeof details> | null) =>
 			makeEnrichedCompetition({ id, latitude_degrees: 34, longitude_degrees: -118, wcif });
@@ -2683,7 +2913,15 @@ describe('fetchFlightsForCompetitions', () => {
 		function run(
 			comps: ReturnType<typeof comp>[],
 			pending: () => boolean,
-			{ skipClosed = false, signal }: { skipClosed?: boolean; signal?: AbortSignal } = {}
+			{
+				skipClosed = false,
+				signal,
+				getRank
+			}: {
+				skipClosed?: boolean;
+				signal?: AbortSignal;
+				getRank?: () => ReadonlyMap<string, number>;
+			} = {}
 		) {
 			const started: Array<{ id: string; hadDetails: boolean }> = [];
 			const promise = fetchFlightsForCompetitions(
@@ -2695,15 +2933,14 @@ describe('fetchFlightsForCompetitions', () => {
 				1,
 				undefined,
 				skipClosed,
-				undefined,
+				({ kind, compId, destination, daysBefore }) => {
+					// Every search starts with the nearest airport, the day before.
+					if (kind !== 'start' || destination !== 'LAX' || daysBefore !== 1) return;
+					const hadDetails = comps.find((c) => c.id === compId)?.wcif !== null;
+					started.push({ id: compId, hadDetails });
+				},
 				signal,
-				{
-					detailsPending: pending,
-					getCompOptions: (c) => {
-						started.push({ id: c.id, hadDetails: c.wcif !== null });
-						return {};
-					}
-				}
+				{ detailsPending: pending, getRank }
 			);
 			return { started, promise };
 		}
@@ -2771,6 +3008,23 @@ describe('fetchFlightsForCompetitions', () => {
 			expect(started).toEqual([{ id: 'NoDetails', hadDetails: false }]);
 		});
 
+		it('holds a comp that old details call closed until they are checked again', async () => {
+			let pending = true;
+			const old = () => details('closed', null, '2025-08-01T00:00:00.000Z');
+			const [reopened, stillClosed] = [comp('Reopened', old()), comp('StillClosed', old())];
+			const { started, promise } = run([reopened, stillClosed], () => pending, {
+				skipClosed: true
+			});
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(started).toEqual([]);
+
+			reopened.wcif = details('open');
+			await vi.advanceTimersByTimeAsync(1000);
+			pending = false;
+			await vi.advanceTimersByTimeAsync(1000);
+			expect([...(await promise).keys()]).toEqual(['Reopened']);
+		});
+
 		it('abort ends the wait immediately', async () => {
 			const controller = new AbortController();
 			const { started, promise } = run([comp('Late', null)], () => true, {
@@ -2781,6 +3035,881 @@ describe('fetchFlightsForCompetitions', () => {
 			await vi.advanceTimersByTimeAsync(0);
 			expect((await promise).size).toBe(0);
 			expect(started).toEqual([]);
+		});
+
+		describe('when lookups get no answer', () => {
+			const open = (id: string) => comp(id, details('open'));
+			const flight = makeFlightResult({ origin: 'DEN', destination: 'LAX', price: 199 });
+			const offline = () => Promise.reject(new TypeError('Failed to fetch'));
+
+			beforeEach(() => vi.stubGlobal('window', new EventTarget()));
+
+			afterEach(async () => {
+				// The outage is shared by all requests: let it end before the next test.
+				global.fetch = vi.fn(async () => makeFetchResponse([flight])) as typeof fetch;
+				const { promise } = run([open('Online')], () => false);
+				await vi.runAllTimersAsync();
+				await promise;
+				vi.unstubAllGlobals();
+			});
+
+			it('searches the comp again a minute later, in screen order', async () => {
+				let online = false;
+				global.fetch = vi.fn(() =>
+					online ? Promise.resolve(makeFetchResponse([flight])) : offline()
+				) as typeof fetch;
+				const { started, promise } = run([open('B'), open('A')], () => false, {
+					getRank: () =>
+						new Map([
+							['A', 0],
+							['B', 1]
+						])
+				});
+				await vi.advanceTimersByTimeAsync(20_000);
+				online = true;
+				await vi.advanceTimersByTimeAsync(30_000);
+				expect(started).toHaveLength(2);
+
+				await vi.runAllTimersAsync();
+				const result = await promise;
+				expect(started.slice(-2).map((s) => s.id)).toEqual(['A', 'B']);
+				expect(result.get('A')?.primary?.flight.price).toBe(199);
+				expect(result.get('B')?.primary?.flight.price).toBe(199);
+			});
+
+			it('gives up after the second try', async () => {
+				global.fetch = vi.fn(offline) as typeof fetch;
+				const { started, promise } = run([open('A')], () => false);
+				await vi.runAllTimersAsync();
+				expect((await promise).get('A')?.failedAirports).toHaveLength(2);
+				expect(started).toHaveLength(2);
+			});
+
+			it('keeps the fares of the first try when the second gets none', async () => {
+				let answered = false;
+				global.fetch = vi.fn(async (url) => {
+					if (url === '/api/flights/cached') return new Response(null, { status: 500 });
+					if (answered) return offline();
+					answered = true;
+					return Promise.resolve(makeFetchResponse([flight]));
+				}) as typeof fetch;
+				const { started, promise } = run([open('A')], () => false);
+				await vi.runAllTimersAsync();
+				expect((await promise).get('A')?.primary?.flight.price).toBe(199);
+				expect(started).toHaveLength(2);
+			});
+
+			it('does not repeat a comp whose lookups were answered with an error', async () => {
+				global.fetch = vi.fn().mockResolvedValue({
+					ok: false,
+					status: 503,
+					json: async () => ({ fallbackUrl: null })
+				});
+				const { started, promise } = run([open('A')], () => false);
+				await vi.runAllTimersAsync();
+				await promise;
+				expect(started).toHaveLength(1);
+			});
+		});
+
+		describe('screen order', () => {
+			const rankOf = (ids: string[]) => new Map(ids.map((id, i) => [id, i]));
+			const open = (id: string) => comp(id, details('open'));
+
+			it('searches from the top card down, then comps hidden by a filter', async () => {
+				const { started, promise } = run(
+					[open('Hidden1'), open('C'), open('Hidden2'), open('A'), open('B')],
+					() => false,
+					{ getRank: () => rankOf(['A', 'B', 'C']) }
+				);
+				await vi.runAllTimersAsync();
+				expect((await promise).size).toBe(5);
+				expect(started.map((s) => s.id)).toEqual(['A', 'B', 'C', 'Hidden1', 'Hidden2']);
+			});
+
+			it('follows a new order mid-search without repeating or dropping comps', async () => {
+				const ids = Array.from({ length: 10 }, (_, i) => `Comp${i}`);
+				let rank = rankOf(ids);
+				const { started, promise } = run(ids.map(open), () => false, { getRank: () => rank });
+				rank = rankOf([...ids].reverse()); // the first 5 are already picked
+				await vi.runAllTimersAsync();
+				expect((await promise).size).toBe(10);
+				expect(started.map((s) => s.id)).toEqual([...ids.slice(0, 5), ...ids.slice(5).reverse()]);
+			});
+
+			it('holds the top card until its details arrive, without blocking the cards below', async () => {
+				const top = comp('Top', null);
+				const { started, promise } = run([open('Below'), top], () => true, {
+					getRank: () => rankOf(['Top', 'Below'])
+				});
+				await vi.advanceTimersByTimeAsync(5000);
+				expect(started.map((s) => s.id)).toEqual(['Below']);
+
+				top.wcif = details('open');
+				await vi.advanceTimersByTimeAsync(1000);
+				await promise;
+				expect(started[1]).toEqual({ id: 'Top', hadDetails: true });
+			});
+
+			it('gives a hidden comp that turns out to be on-the-spot its place in the list', async () => {
+				// WCA's list calls it closed, so it has no card until its details arrive.
+				const spot = comp('Spot', null);
+				const ids = Array.from({ length: 10 }, (_, i) => `Comp${i}`);
+				const withSpot = [...ids.slice(0, 6), 'Spot', ...ids.slice(6)];
+				const { started, promise } = run([...ids.map(open), spot], () => true, {
+					skipClosed: true,
+					getRank: () => rankOf(spot.wcif ? withSpot : ids)
+				});
+				spot.wcif = details('on-the-spot'); // the first 5 are already picked
+				await vi.runAllTimersAsync();
+				await promise;
+				expect(started.map((s) => s.id)).toEqual(withSpot);
+			});
+
+			it('uses screen order for comps whose details never arrive', async () => {
+				const { started, promise } = run([comp('B', null), comp('A', null)], () => false, {
+					getRank: () => rankOf(['A', 'B'])
+				});
+				await vi.runAllTimersAsync();
+				await promise;
+				expect(started.map((s) => s.id)).toEqual(['A', 'B']);
+			});
+
+			it('still searches closed comps last, even when shown at the top', async () => {
+				const { started, promise } = run(
+					[open('Open'), comp('Closed', details('closed'))],
+					() => false,
+					{ getRank: () => rankOf(['Closed', 'Open']) }
+				);
+				await vi.runAllTimersAsync();
+				await promise;
+				expect(started.map((s) => s.id)).toEqual(['Open', 'Closed']);
+			});
+		});
+	});
+
+	describe('first prices', () => {
+		type Search = { origin: string; destination: string; departDate: string };
+		const wcif = (registrationStatus: 'open' | 'closed' | 'on-the-spot') => ({
+			onTheSpotRegistration: registrationStatus === 'on-the-spot',
+			competitorLimit: 100,
+			competitorCount: 20,
+			registrationStatus,
+			scheduleStartTime: null,
+			scheduleEndTime: null,
+			venueTimezone: null
+		});
+		const comp = (id: string, overrides: Parameters<typeof makeEnrichedCompetition>[0] = {}) =>
+			makeEnrichedCompetition({ id, wcif: wcif('open'), ...overrides });
+		const fare = (
+			origin: string,
+			destination: string,
+			price: number,
+			arrival = '2025-08-14T12:00:00'
+		) => makeFlightResult({ origin, destination, price, arrivalTime: arrival });
+		const isCombined = (s: Search) => s.destination.includes(',');
+
+		/** Runs a search where `answer` plays the server; lookups take a second each. */
+		function run(
+			comps: ReturnType<typeof comp>[],
+			answer: (s: Search) => FlightResult[] | Promise<FlightResult[]> | 'failed',
+			{
+				homes = ['DEN'],
+				lookupMs = 1000,
+				withFirstPrices = true,
+				pending = () => false,
+				cachedRoutes = [],
+				signal,
+				maxStops,
+				getRank = () => new Map(comps.map((c, i) => [c.id, i])),
+				onUpdate = vi.fn()
+			}: {
+				homes?: string[];
+				lookupMs?: number;
+				withFirstPrices?: boolean;
+				pending?: () => boolean;
+				/** Routes the server has cached, answered in one batch. */
+				cachedRoutes?: string[];
+				signal?: AbortSignal;
+				maxStops?: number;
+				getRank?: () => ReadonlyMap<string, number>;
+				onUpdate?: (flights: Map<string, CompFlightData>) => void;
+			} = {}
+		) {
+			const searches: Search[] = [];
+			const first: Array<[string, string, number]> = [];
+			global.fetch = vi.fn(async (url: string) => {
+				if (url === '/api/flights/cached') {
+					const answers = await Promise.all(
+						cachedRoutes.map(async (route) => {
+							const [origin, destination, departDate] = route.split(':');
+							const flights = await answer({ origin, destination, departDate });
+							return { route, status: 200, body: { flights }, expiresInMs: 60_000 };
+						})
+					);
+					return new Response(JSON.stringify({ answers }));
+				}
+				const search = Object.fromEntries(new URL(url, 'http://x').searchParams) as Search;
+				searches.push(search);
+				await new Promise((resolve) => setTimeout(resolve, lookupMs));
+				const flights = await answer(search);
+				if (flights !== 'failed') return makeFetchResponse(flights);
+				return { ok: false, status: 503, json: async () => ({}) } as Response;
+			}) as unknown as typeof fetch;
+			const promise = fetchFlightsForCompetitions(
+				comps,
+				homes,
+				new Map(comps.map((c) => [c.id, 2000])),
+				500,
+				onUpdate,
+				3,
+				undefined,
+				true,
+				undefined,
+				signal,
+				{
+					maxStops,
+					detailsPending: pending,
+					getRank,
+					onFirstPrice: withFirstPrices
+						? (id, { flight }) =>
+								first.push([id, `${flight.origin}-${flight.destination}`, flight.price])
+						: undefined
+				}
+			);
+			return { searches, first, promise };
+		}
+
+		beforeEach(() => {
+			vi.useFakeTimers({ now: new Date('2025-07-20T12:00:00Z') });
+			vi.stubGlobal('window', new EventTarget());
+			const airports = 'LAX SFO SAN SJC OAK SMF BUR LGB ONT SNA PSP FAT'.split(' ');
+			vi.mocked(findNearestAirports).mockReturnValue(
+				airports.map((iata, i) => ({
+					airport: { iata, name: iata, latitude: 34, longitude: -118, city: iata, country: 'US' },
+					distanceKm: 50 + i
+				}))
+			);
+		});
+
+		afterEach(() => {
+			vi.useRealTimers();
+			vi.unstubAllGlobals();
+		});
+
+		it('asks once for all homes and the 5 nearest airports, then runs the same full search', async () => {
+			const answer = (s: Search) =>
+				isCombined(s) ? [fare('DEN', 'SFO', 250)] : [fare(s.origin, s.destination, 300)];
+			const comps = [comp('A'), comp('B')];
+			const plain = run(comps, answer, { homes: ['DEN', 'COS'], withFirstPrices: false });
+			await vi.runAllTimersAsync();
+			const { searches, first, promise } = run(comps, answer, { homes: ['DEN', 'COS'] });
+			await vi.runAllTimersAsync();
+
+			expect(searches[0]).toMatchObject({
+				origin: 'DEN,COS',
+				destination: 'LAX,SFO,SAN,SJC,OAK',
+				departDate: '2025-08-12'
+			});
+			expect(searches.filter(isCombined)).toHaveLength(2);
+			expect(first).toEqual([
+				['A', 'DEN-SFO', 250],
+				['B', 'DEN-SFO', 250]
+			]);
+			expect(plain.searches.some(isCombined)).toBe(false);
+			expect(searches).toHaveLength(plain.searches.length + 2);
+			expect(await promise).toEqual(await plain.promise);
+		});
+
+		it('shows the nearest airport with an in-time fare, from the primary home if it has one', async () => {
+			const late = '2025-08-15T12:00:00';
+			const page = [
+				fare('COS', 'LAX', 90),
+				{ ...fare('DEN', 'SAN', 100), stops: 2 },
+				fare('DEN', 'LAX', 120, late),
+				fare('DEN', 'OAK', 150),
+				fare('DEN', 'SAN', 180),
+				fare('DEN', 'SAN', 190)
+			];
+			const answer = (s: Search) => (isCombined(s) ? page : []);
+			const both = run([comp('A')], answer, { homes: ['DEN', 'COS'], maxStops: 1 });
+			await vi.runAllTimersAsync();
+			expect(both.first).toEqual([['A', 'DEN-SAN', 180]]);
+
+			page.splice(1);
+			const other = run([comp('A')], answer, { homes: ['DEN', 'COS'] });
+			await vi.runAllTimersAsync();
+			expect(other.first).toEqual([['A', 'COS-LAX', 90]]);
+		});
+
+		it('gives the top 10 their first prices, then their full searches, before the rest', async () => {
+			const at = (i: number) => ({
+				start_date: `2025-08-${10 + i}`,
+				end_date: `2025-08-${10 + i}`
+			});
+			const comps = Array.from({ length: 14 }, (_, i) => comp(`C${i}`, at(i)));
+			const { searches } = run(comps, (s) => [
+				fare(s.origin, 'LAX', 200, `${s.departDate}T12:00:00`)
+			]);
+			await vi.runAllTimersAsync();
+			// Each competition is told apart by its first day: 3 days before for the first price.
+			const order = searches.filter(isCombined).map((s) => Number(s.departDate.slice(8)) - 7);
+			expect(order).toEqual(comps.map((_, i) => i));
+			expect(searches.slice(0, 10).every(isCombined)).toBe(true);
+			const eleventh = searches.findIndex((s) => isCombined(s) && s.departDate === '2025-08-17');
+			const lastTop = searches.findIndex((s) => !isCombined(s) && s.departDate === '2025-08-18');
+			expect(eleventh).toBeGreaterThan(lastTop);
+		});
+
+		it('skips competitions closed by date until their details allow on-the-spot entry', async () => {
+			let pending = true;
+			const closedByDate = { registration_close: '2025-07-01T00:00:00Z', wcif: null };
+			const spot = comp('Spot', closedByDate);
+			const closed = comp('Closed', closedByDate);
+			const answer = (s: Search) => [fare(s.origin, 'LAX', 200)];
+			const { first, searches, promise } = run(
+				[spot, closed, comp('NoDetails', { wcif: null })],
+				answer,
+				{
+					pending: () => pending
+				}
+			);
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(first.map(([id]) => id)).toEqual(['NoDetails']);
+			expect(searches).toHaveLength(1);
+
+			spot.wcif = wcif('on-the-spot');
+			closed.wcif = wcif('closed');
+			pending = false;
+			await vi.runAllTimersAsync();
+			expect(first.map(([id]) => id)).toEqual(['NoDetails', 'Spot']);
+			expect([...(await promise).keys()].sort()).toEqual(['NoDetails', 'Spot']);
+		});
+
+		it('leaves later, or not at all, when the earlier days are over', async () => {
+			vi.setSystemTime(new Date('2025-08-14T18:00:00Z'));
+			const today = { start_date: '2025-08-14', end_date: '2025-08-14' };
+			const { searches } = run([comp('Tomorrow'), comp('Today', today)], () => []);
+			await vi.runAllTimersAsync();
+			const days = searches.filter(isCombined).map((s) => s.departDate);
+			expect(new Set(days)).toEqual(new Set(['2025-08-14']));
+		});
+
+		it.each([
+			['fails', 'failed' as const, 3],
+			['is empty', [], 3 * 3]
+		])(
+			'gives up when every combined search %s, and still finds every fare',
+			async (_, page, lookups) => {
+				const comps = Array.from({ length: 12 }, (_, i) => comp(`C${i}`));
+				const answer = (s: Search) => (isCombined(s) ? page : [fare(s.origin, s.destination, 300)]);
+				const { searches, first, promise } = run(comps, answer);
+				await vi.runAllTimersAsync();
+				expect(searches.filter(isCombined)).toHaveLength(lookups);
+				expect(first).toEqual([]);
+				expect([...(await promise).values()].every((r) => r.primary?.flight.price === 300)).toBe(
+					true
+				);
+			}
+		);
+
+		it('searches a hidden competition again once the filter shows it and its details load', async () => {
+			// Hidden by the event filter: no details, no place on screen, searched all the same.
+			const comps = Array.from({ length: 12 }, (_, i) => comp(`C${i}`, { wcif: null }));
+			const [changed] = comps;
+			const seen: Array<CompFlightData | undefined> = [];
+			const { searches, promise } = run(
+				comps,
+				// Landing on the first day counts as late, until the schedule says it starts at noon.
+				({ origin, departDate }) =>
+					departDate === '2025-08-14'
+						? [fare(origin, 'LAX', 100, '2025-08-15T06:00:00')]
+						: [fare(origin, 'LAX', 300)],
+				{
+					getRank: () => new Map(changed.wcif ? [[changed.id, 0]] : []),
+					onUpdate: (flights) => seen.push(flights.get(changed.id))
+				}
+			);
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(seen.at(-1)).toMatchObject({ withoutDetails: true });
+			expect(seen.at(-1)?.primary?.flight.price).toBe(300);
+
+			changed.wcif = { ...wcif('open'), scheduleStartTime: '2025-08-15T12:00:00Z' };
+			await vi.runAllTimersAsync();
+			const flights = await promise;
+			expect(flights.get(changed.id)?.primary?.flight.price).toBe(100);
+			expect(flights.get(changed.id)?.withoutDetails).toBeUndefined();
+			expect(flights.get('C1')?.withoutDetails).toBe(true);
+			// Two results, a fare on the card throughout, and no first price on top of it
+			expect(new Set(seen).size).toBe(2);
+			expect(seen.every((f) => f?.primary)).toBe(true);
+			expect(searches.some(isCombined)).toBe(false);
+		});
+
+		it('stops when full searches are answered at once, from the cache', async () => {
+			const comps = Array.from({ length: 30 }, (_, i) => comp(`C${i}`));
+			const { searches, promise } = run(comps, (s) => [fare(s.origin, 'LAX', 200)], {
+				lookupMs: 5
+			});
+			await vi.runAllTimersAsync();
+			expect((await promise).size).toBe(30);
+			expect(searches.filter(isCombined)).toHaveLength(10);
+		});
+
+		it('asks for none when the server has a whole search cached', async () => {
+			const answer = (s: Search) => [fare(s.origin, s.destination, 200)];
+			const nearest = ['LAX', 'SFO', 'SAN', 'SJC', 'OAK'];
+			const days = ['2025-08-17', '2025-08-18', '2025-08-19'];
+			const later = comp('A', { start_date: '2025-08-20', end_date: '2025-08-21' });
+			const cachedRoutes = days.flatMap((day) =>
+				nearest.map((iata) => `DEN:${iata}:${day}:2025-08-22`)
+			);
+			const cached = run([later], answer, { cachedRoutes });
+			await vi.runAllTimersAsync();
+			expect((await cached.promise).get('A')?.primary?.flight.price).toBe(200);
+			expect(cached.searches).toEqual([]);
+
+			// One route missing: the search takes a lookup, so a first price is worth it.
+			const almost = run([later], answer, { cachedRoutes: cachedRoutes.slice(1) });
+			await vi.runAllTimersAsync();
+			expect(almost.searches.map(isCombined)).toEqual([true, false]);
+		});
+
+		it('asks again after a lost connection', async () => {
+			const isOffline = () => Date.now() < Date.parse('2025-07-20T12:00:30Z');
+			const { first, promise } = run([comp('A')], (s) =>
+				isOffline()
+					? Promise.reject(new TypeError('Failed to fetch'))
+					: [fare(s.origin, 'LAX', 200)]
+			);
+			await vi.runAllTimersAsync();
+			expect((await promise).get('A')?.primary?.flight.price).toBe(200);
+			expect(first.length).toBeLessThanOrEqual(1);
+		});
+
+		it('moves on when a first price is held up, and ignores it once the search is over', async () => {
+			const answer = (s: Search) =>
+				isCombined(s)
+					? new Promise<FlightResult[]>((resolve) =>
+							setTimeout(() => resolve([fare('DEN', 'LAX', 100)]), 60_000)
+						)
+					: [fare(s.origin, 'LAX', 200)];
+			const held = run([comp('A')], answer);
+			await vi.advanceTimersByTimeAsync(45_000);
+			expect((await held.promise).get('A')?.primary?.flight.price).toBe(200);
+			await vi.runAllTimersAsync();
+			expect(held.first).toEqual([]);
+
+			const controller = new AbortController();
+			const stopped = run([comp('A')], answer, { signal: controller.signal });
+			await vi.advanceTimersByTimeAsync(500);
+			controller.abort();
+			await vi.runAllTimersAsync();
+			await stopped.promise;
+			expect(stopped.first).toEqual([]);
+		});
+	});
+
+	describe('with expired answers', () => {
+		const comp = (id: string) =>
+			makeEnrichedCompetition({
+				id,
+				latitude_degrees: 34,
+				longitude_degrees: -118,
+				wcif: {
+					onTheSpotRegistration: false,
+					competitorLimit: 100,
+					competitorCount: 20,
+					registrationStatus: 'open',
+					scheduleStartTime: null,
+					scheduleEndTime: null,
+					venueTimezone: null
+				}
+			});
+		const sfo = makeFlightResult({ origin: 'DEN', destination: 'SFO', price: 150 });
+		const lax = makeFlightResult({ origin: 'DEN', destination: 'LAX', price: 90 });
+		const oldEmpty = () =>
+			({
+				ok: true,
+				json: async () => ({ flights: [], fetchedAt: '2025-08-01T00:00:00Z', stale: true })
+			}) as unknown as Response;
+		const failure = () =>
+			({ ok: false, status: 503, json: async () => ({}) }) as unknown as Response;
+
+		/** SFO has a fare. LAX has an old "no flights", and `lax` when asked again. */
+		function run(
+			comps: ReturnType<typeof comp>[],
+			laxNow: (url: string) => Response,
+			sfoNow: (url: string) => Response = () => makeFetchResponse([sfo]),
+			{ batch = [], ...options }: { batch?: object[] } & FlightSearchOptions = {}
+		) {
+			const urls: string[] = [];
+			global.fetch = vi.fn().mockImplementation(async (url: string) => {
+				if (url === '/api/flights/cached') return new Response(JSON.stringify({ answers: batch }));
+				urls.push(url);
+				if (url.includes('destination=SFO')) return sfoNow(url);
+				return url.includes('stale=1') ? oldEmpty() : laxNow(url);
+			});
+			const log: string[] = [];
+			const updates: Array<Map<string, CompFlightData>> = [];
+			const onRouteEvent = vi.fn(() => void log.push('route'));
+			const promise = fetchFlightsForCompetitions(
+				comps,
+				['DEN'],
+				new Map(comps.map((c) => [c.id, 2000])),
+				500,
+				(m) => {
+					log.push('update');
+					updates.push(m);
+				},
+				1,
+				undefined,
+				true,
+				onRouteEvent,
+				undefined,
+				{ ...options, onRecheck: () => void log.push('recheck') }
+			);
+			return { promise, urls, updates, log };
+		}
+
+		it('shows them first, then updates only the competition whose answer changed', async () => {
+			const a = { ...comp('A'), start_date: '2025-09-20' };
+			// Only this competition's route has flights now.
+			const { promise, updates, log } = run([a, comp('B')], (url) =>
+				makeFetchResponse(url.includes('departDate=2025-09-19') ? [lax] : [])
+			);
+			const result = await promise;
+
+			expect(updates).toHaveLength(3);
+			expect(updates[1].get('A')?.primary?.flight.destination).toBe('SFO');
+			expect([...updates[2].keys()]).toEqual(['A']);
+			expect(result.get('A')?.primary?.flight.destination).toBe('LAX');
+			expect(result.get('B')?.primary?.flight.destination).toBe('SFO');
+			expect(log.slice(log.indexOf('recheck'))).toEqual(['recheck', 'update']);
+		});
+
+		it('asks the second time without accepting expired answers or skipping the cache', async () => {
+			const { promise, urls } = run([comp('A')], () => makeFetchResponse([]));
+			await promise;
+			const asked = urls.map((u) => u.match(/destination=(\w+)/)![1] + /&(stale|nocache)/.test(u));
+			// Only the expired answer is asked for again.
+			expect(asked).toEqual(['LAXtrue', 'SFOtrue', 'LAXfalse']);
+		});
+
+		it('takes them from the batch, but checks them one by one', async () => {
+			const answer = (iata: string, body: object) => ({
+				route: `DEN:${iata}:2025-09-29:2025-10-01`,
+				status: 200,
+				body,
+				expiresInMs: 60_000
+			});
+			const batch = [
+				answer('LAX', { flights: [], fetchedAt: '2025-08-01T00:00:00Z', stale: true }),
+				answer('SFO', { flights: [sfo], fetchedAt: '2025-08-01T00:00:00Z' })
+			];
+			const firstPrice = vi.fn();
+			const a = { ...comp('A'), start_date: '2025-09-30', end_date: '2025-09-30' };
+			const { promise, urls } = run([a], () => makeFetchResponse([lax]), undefined, {
+				batch,
+				onFirstPrice: firstPrice
+			});
+			expect((await promise).get('A')?.primary?.flight.destination).toBe('LAX');
+			// The LAX check, then the search it leads to. None of it from the batch, which is old.
+			expect(urls.map((u) => u.match(/destination=(\w+)/)![1])).toEqual(['LAX', 'LAX', 'SFO']);
+			expect(urls.some((u) => u.includes('stale=1'))).toBe(false);
+			expect(firstPrice).not.toHaveBeenCalled();
+		});
+
+		it('keeps the old answer, without a warning, when the recheck fails', async () => {
+			const { promise, updates } = run([comp('A')], failure);
+			const data = (await promise).get('A');
+			expect(data?.primary?.flight.destination).toBe('SFO');
+			expect(data?.failedAirports).toBeUndefined();
+			expect(updates).toHaveLength(1);
+		});
+
+		it('stops at the first route with flights and searches from there', async () => {
+			const { promise, urls } = run(
+				[comp('A')],
+				() => makeFetchResponse([lax]),
+				(url) => (url.includes('stale=1') ? oldEmpty() : makeFetchResponse([]))
+			);
+			expect((await promise).get('A')?.primary?.flight.destination).toBe('LAX');
+			// Once with the old answer, and once in the search that follows the LAX hit.
+			expect(urls.filter((u) => u.includes('destination=SFO'))).toHaveLength(2);
+		});
+	});
+
+	describe('with an event filter (isWanted)', () => {
+		const comp = (id: string, registrationStatus: 'open' | 'closed' = 'open') =>
+			makeEnrichedCompetition({
+				id,
+				latitude_degrees: 34,
+				longitude_degrees: -118,
+				wcif: {
+					onTheSpotRegistration: false,
+					competitorLimit: 100,
+					competitorCount: 20,
+					registrationStatus,
+					scheduleStartTime: null,
+					scheduleEndTime: null,
+					venueTimezone: null
+				}
+			});
+		const comps = (prefix: string, count: number) =>
+			Array.from({ length: count }, (_, i) => comp(`${prefix}${i}`));
+
+		/** Every competition takes one lookup of `lookupMs`: too long to have come from the cache. */
+		const lookupMs = 4000;
+		function run(
+			pool: ReturnType<typeof comp>[],
+			isWanted: (id: string) => boolean,
+			options: FlightSearchOptions = {}
+		) {
+			const started: string[] = [];
+			const promise = fetchFlightsForCompetitions(
+				pool,
+				['DEN'],
+				new Map(pool.map((c) => [c.id, 2000])),
+				500,
+				vi.fn(),
+				1,
+				undefined,
+				false,
+				(event) => {
+					if (event.kind === 'start') started.push(event.compId);
+				},
+				undefined,
+				{ ...options, isWanted: (c) => isWanted(c.id) }
+			);
+			return { started, promise };
+		}
+
+		beforeEach(() => {
+			vi.useFakeTimers();
+			(findNearestAirports as ReturnType<typeof vi.fn>).mockReturnValue([
+				{ airport: { iata: 'LAX', latitude: 33.94, longitude: -118.41 }, distanceKm: 50 }
+			]);
+			const flight = makeFlightResult({ origin: 'DEN', destination: 'LAX', price: 199 });
+			global.fetch = vi.fn().mockImplementation(async (url: string) => {
+				if (url.startsWith('/api/flights/cached')) return makeFetchResponse([]);
+				await new Promise((resolve) => setTimeout(resolve, lookupMs));
+				return makeFetchResponse([flight]);
+			});
+		});
+
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		it('searches only wanted competitions and ends without the others', async () => {
+			const { started, promise } = run([comp('Hidden'), comp('Shown')], (id) => id === 'Shown');
+			await vi.advanceTimersByTimeAsync(lookupMs + 500);
+			expect([...(await promise).keys()]).toEqual(['Shown']);
+			expect(started).toEqual(['Shown']);
+		});
+
+		it('ends at once when nothing is wanted', async () => {
+			const { promise } = run(comps('Hidden', 3), () => false);
+			expect((await promise).size).toBe(0);
+			expect(global.fetch).not.toHaveBeenCalled();
+		});
+
+		it('searches competitions that become wanted, with all its workers', async () => {
+			let wanted = 'Shown';
+			const { started, promise } = run([comp('Shown'), ...comps('Later', 4)], (id) =>
+				id.startsWith(wanted)
+			);
+			await vi.advanceTimersByTimeAsync(100);
+			expect(started).toEqual(['Shown']);
+
+			wanted = 'Later';
+			await vi.advanceTimersByTimeAsync(500);
+			expect(started).toEqual(['Shown', 'Later0', 'Later1', 'Later2', 'Later3']);
+
+			await vi.advanceTimersByTimeAsync(lookupMs + 500);
+			expect((await promise).size).toBe(5);
+		});
+
+		it('finishes competitions already being searched when they are no longer wanted', async () => {
+			let isWanted = true;
+			const { started, promise } = run(comps('Comp', 7), () => isWanted);
+			await vi.advanceTimersByTimeAsync(100);
+			isWanted = false;
+			await vi.advanceTimersByTimeAsync(lookupMs + 500);
+			expect((await promise).size).toBe(5);
+			expect(started).toHaveLength(5);
+		});
+
+		it('searches open competitions that become wanted before the remaining closed ones', async () => {
+			let wanted = 'Closed';
+			const closed = Array.from({ length: 7 }, (_, i) => comp(`Closed${i}`, 'closed'));
+			const { started, promise } = run([...closed, comp('Open')], (id) => id.startsWith(wanted));
+			await vi.advanceTimersByTimeAsync(100);
+			expect(started).toHaveLength(5);
+
+			wanted = '';
+			await vi.advanceTimersByTimeAsync(lookupMs * 4);
+			expect((await promise).size).toBe(8);
+			expect(started.slice(5)).toEqual(['Open', 'Closed5', 'Closed6']);
+		});
+
+		it('takes competitions that become wanted in the screen order of the new filter', async () => {
+			let shown = comps('Shown', 6).map((c) => c.id);
+			const pool = [...comps('Shown', 6), ...comps('Later', 7)];
+			const { started, promise } = run(pool, (id) => shown.includes(id), {
+				getRank: () => new Map(shown.map((id, i) => [id, i]))
+			});
+			await vi.advanceTimersByTimeAsync(100);
+			shown = ['Later6', 'Later5', 'Later4', 'Shown5', 'Later3', 'Later2', 'Later1', 'Later0'];
+			await vi.advanceTimersByTimeAsync(lookupMs * 4);
+			await promise;
+			expect(started.slice(5)).toEqual(shown);
+		});
+
+		it('asks for cached flights only for wanted competitions, and for the others in one go later', async () => {
+			let wanted = 'Shown';
+			const { promise } = run([...comps('Later', 6), ...comps('Shown', 2)], (id) =>
+				id.startsWith(wanted)
+			);
+			const batchSizes = () =>
+				vi
+					.mocked(global.fetch)
+					.mock.calls.filter(([url]) => url === '/api/flights/cached')
+					.map(([, init]) => JSON.parse(init!.body as string).trips.length);
+			await vi.advanceTimersByTimeAsync(100);
+			expect(batchSizes()).toEqual([2]);
+
+			wanted = 'Later';
+			await vi.advanceTimersByTimeAsync(lookupMs * 4);
+			await promise;
+			expect(batchSizes()).toEqual([2, 6]);
+		});
+
+		it('waits out a lost connection for competitions that become wanted', async () => {
+			vi.stubGlobal('window', new EventTarget());
+			const answer = vi.mocked(global.fetch).getMockImplementation()!;
+			let isOnline = true;
+			global.fetch = vi.fn((url, init) =>
+				isOnline ? answer(url, init) : Promise.reject(new TypeError('Failed to fetch'))
+			);
+			let wanted = 'Shown';
+			const { promise } = run([comp('Shown'), ...comps('Later', 3)], (id) => id.startsWith(wanted));
+			await vi.advanceTimersByTimeAsync(100);
+			isOnline = false;
+			wanted = 'Later';
+			await vi.advanceTimersByTimeAsync(90_000);
+			isOnline = true;
+			await vi.advanceTimersByTimeAsync(30_000);
+			const found = await promise;
+			vi.unstubAllGlobals();
+			expect([...found.keys()].sort()).toEqual(['Later0', 'Later1', 'Later2', 'Shown']);
+			for (const data of found.values()) {
+				expect(data.primary?.flight.price).toBe(199);
+				expect(data.failedAirports).toBeUndefined();
+			}
+		});
+
+		it('only gets the link for one that becomes wanted once its departure day is over', async () => {
+			vi.mocked(findNearestAirports).mockReturnValue(
+				['LAX', 'SFO'].map((iata) => ({
+					airport: { iata, name: iata, latitude: 34, longitude: -118, city: iata, country: 'US' },
+					distanceKm: 50
+				}))
+			);
+			vi.setSystemTime('2025-08-01T00:00:00Z');
+			const shown = { ...comp('Shown'), start_date: '2025-08-20', end_date: '2025-08-21' };
+			const later = { ...comp('Later'), start_date: '2025-08-01', end_date: '2025-08-02' };
+			let isLaterWanted = false;
+			const { promise } = run([shown, later], (id) => id === 'Shown' || isLaterWanted);
+			await vi.advanceTimersByTimeAsync(100);
+			vi.setSystemTime('2025-08-01T12:00:00Z');
+			isLaterWanted = true;
+			await vi.advanceTimersByTimeAsync(lookupMs * 2);
+			expect((await promise).size).toBe(2);
+			const days = vi
+				.mocked(global.fetch)
+				.mock.calls.map(([url]) => String(url).match(/departDate=([\d-]+)/)?.[1])
+				.filter(Boolean);
+			expect(days).toEqual(['2025-08-19', '2025-08-19', '2025-07-31']);
+		});
+
+		describe('and first prices', () => {
+			/** Shows `ids`, in that order, until told otherwise. */
+			function runOnScreen(
+				pool: ReturnType<typeof comp>[],
+				ids: string[],
+				options: FlightSearchOptions = {}
+			) {
+				const screen = { ids };
+				const first: string[] = [];
+				const result = run(pool, (id) => screen.ids.includes(id), {
+					...options,
+					getRank: () => new Map(screen.ids.map((id, i) => [id, i])),
+					onFirstPrice: (id) => first.push(id)
+				});
+				return { screen, first, ...result };
+			}
+
+			beforeEach(() => {
+				vi.stubGlobal('window', new EventTarget());
+			});
+			afterEach(() => {
+				vi.unstubAllGlobals();
+			});
+
+			it('asks for them only for the cards on screen', async () => {
+				const { screen, first, promise } = runOnScreen(
+					[...comps('Shown', 2), ...comps('Later', 2)],
+					['Shown0', 'Shown1']
+				);
+				await vi.advanceTimersByTimeAsync(lookupMs + 100);
+				expect(first).toEqual(['Shown0', 'Shown1']);
+
+				screen.ids = ['Later1', 'Later0'];
+				await vi.advanceTimersByTimeAsync(lookupMs * 5);
+				await promise;
+				expect(first).toEqual(['Shown0', 'Shown1', 'Later1', 'Later0']);
+			});
+
+			it('leaves cards that appear while it checks expired answers to the next search', async () => {
+				const pool = [...comps('Shown', 7), { ...comp('Later'), start_date: '2025-11-20' }];
+				const ids = pool.map((c) => c.id);
+				const asked: string[] = [];
+				const answer = vi.mocked(global.fetch).getMockImplementation()!;
+				global.fetch = vi.fn(async (url, init) => {
+					asked.push(String(url));
+					const res = await answer(url, init);
+					if (!String(url).includes('stale=1')) return res;
+					return new Response(JSON.stringify({ flights: [], fetchedAt: '', stale: true }));
+				});
+				const { screen, promise } = runOnScreen(pool, ids.slice(0, 7), {
+					onRecheck: () => {
+						screen.ids = ids;
+					}
+				});
+				await vi.advanceTimersByTimeAsync(lookupMs * 20);
+				const found = await promise;
+				expect(found.size).toBe(7);
+				expect(found.get('Shown6')?.primary?.flight.price).toBe(199);
+				expect(asked.filter((url) => url.includes('departDate=2025-11-19'))).toEqual([]);
+			});
+
+			it('keeps all its workers when the filter shows nothing for a moment', async () => {
+				const pool = comps('Comp', 20);
+				const ids = pool.map((c) => c.id);
+				const { screen, started, promise } = runOnScreen(pool, ids);
+				const startedAt = Date.now();
+				const took = promise.then(() => Date.now() - startedAt);
+				await vi.advanceTimersByTimeAsync(lookupMs / 2);
+				screen.ids = [];
+				await vi.advanceTimersByTimeAsync(lookupMs / 4);
+				screen.ids = ids;
+				await vi.advanceTimersByTimeAsync(lookupMs * 40);
+				expect(started).toHaveLength(20);
+				// 20 searches and at least 10 first prices: 6 rounds for five workers, 30 for one.
+				expect(await took).toBeLessThan(lookupMs * 10);
+			});
 		});
 	});
 });
@@ -3507,6 +4636,162 @@ describe('fetchReturnFlights', () => {
 	});
 });
 
+describe('lost connection', () => {
+	const MINUTE = 60_000;
+	const flight = makeFlightResult({ origin: 'DEN', destination: 'LAX', price: 199 });
+	const comp = makeEnrichedCompetition({ latitude_degrees: 34, longitude_degrees: -118 });
+	const lost = () => Promise.reject(new TypeError('Failed to fetch'));
+	const answered = () => Promise.resolve(makeFetchResponse([flight], 'https://google/flights'));
+	/** Single flight lookups, without the batch and the checks whether the server answers. */
+	let flightRequests: string[];
+
+	beforeEach(() => {
+		vi.restoreAllMocks();
+		vi.useFakeTimers();
+		vi.stubGlobal('window', new EventTarget());
+		flightRequests = [];
+		(findNearestAirports as ReturnType<typeof vi.fn>).mockReturnValue([
+			{ airport: { iata: 'LAX', name: 'LAX', city: 'LA', country: 'US' }, distanceKm: 50 }
+		]);
+	});
+
+	afterEach(async () => {
+		await vi.advanceTimersByTimeAsync(5000);
+		vi.useRealTimers();
+		vi.unstubAllGlobals();
+	});
+
+	const nothingCached = async () => new Response(JSON.stringify({ answers: [] }));
+
+	function mockFlights(
+		flights: () => Promise<Response>,
+		health = answered,
+		batch: () => Promise<Response> = nothingCached
+	) {
+		global.fetch = vi.fn((url) => {
+			if (url === '/api/health') return health();
+			if (url === '/api/flights/cached') return batch();
+			flightRequests.push(String(url));
+			return flights();
+		});
+	}
+
+	function search(count: number, signal?: AbortSignal) {
+		const comps = Array.from({ length: count }, (_, i) => ({ ...comp, id: `Comp${i}` }));
+		const events: string[] = [];
+		const result = fetchFlightsForCompetitions(
+			comps,
+			['DEN'],
+			new Map(comps.map((c) => [c.id, 2000])),
+			500,
+			vi.fn(),
+			1,
+			undefined,
+			false,
+			(e) => events.push(e.kind),
+			signal
+		);
+		return { result, events };
+	}
+
+	it('a search waits out a one-minute drop and still prices every competition', async () => {
+		let online = false;
+		const request = () => (online ? answered() : lost());
+		mockFlights(request, request, () => (online ? nothingCached() : lost()));
+		const { result, events } = search(8);
+		await vi.advanceTimersByTimeAsync(MINUTE);
+		expect(events).toEqual(Array(5).fill('start'));
+		expect(flightRequests).toHaveLength(5);
+
+		online = true;
+		await vi.advanceTimersByTimeAsync(5000);
+		const flights = await result;
+		expect(flights.size).toBe(8);
+		for (const f of flights.values()) {
+			expect(f.primary?.flight.price).toBe(199);
+			expect(f.failedAirports).toBeUndefined();
+		}
+		expect(events).not.toContain('error');
+	});
+
+	it('a search repeats a request whose answer was cut off halfway', async () => {
+		const cutOff = () =>
+			Promise.resolve({ ok: true, status: 200, json: lost } as unknown as Response);
+		mockFlights(vi.fn(answered).mockImplementationOnce(cutOff));
+		const { result } = search(1);
+		await vi.advanceTimersByTimeAsync(0);
+		expect((await result).get('Comp0')?.primary?.flight.price).toBe(199);
+		expect(flightRequests).toHaveLength(2);
+		expect(flightRequests[1]).toBe(flightRequests[0]);
+	});
+
+	it('a search cancels at once while waiting, without reporting failed routes', async () => {
+		mockFlights(lost, lost);
+		const controller = new AbortController();
+		const { result, events } = search(8, controller.signal);
+		await vi.advanceTimersByTimeAsync(4500);
+		controller.abort();
+		expect((await result).size).toBe(0);
+		expect(events).toEqual(Array(5).fill('start'));
+		const sent = vi.mocked(global.fetch).mock.calls.length;
+		await vi.advanceTimersByTimeAsync(MINUTE);
+		expect(global.fetch).toHaveBeenCalledTimes(sent);
+	});
+
+	it.each([502, 503])(
+		'a search still reports HTTP %i at once, without a repeat',
+		async (status) => {
+			mockFlights(() =>
+				Promise.resolve({ ok: false, status, json: async () => ({}) } as unknown as Response)
+			);
+			const { result, events } = search(1);
+			await vi.advanceTimersByTimeAsync(0);
+			expect((await result).get('Comp0')?.failedAirports).toHaveLength(1);
+			expect(events).toEqual(['start', 'error']);
+			expect(flightRequests).toHaveLength(1);
+		}
+	);
+
+	it('a drop does not use up a 429 retry', async () => {
+		const busy = () =>
+			Promise.resolve({
+				ok: false,
+				status: 429,
+				headers: new Headers({ 'Retry-After': '1' }),
+				json: async () => ({})
+			} as unknown as Response);
+		mockFlights(
+			vi
+				.fn(answered)
+				.mockImplementationOnce(busy)
+				.mockImplementationOnce(lost)
+				.mockImplementationOnce(busy)
+		);
+		const { result } = search(1);
+		await vi.advanceTimersByTimeAsync(2000);
+		expect((await result).get('Comp0')?.primary?.flight.price).toBe(199);
+	});
+
+	it('a card refresh, a retry and return flights fail at once and send nothing twice', async () => {
+		mockFlights(lost);
+		const existing: CompFlightData = {
+			primary: null,
+			cheaperAlt: null,
+			cheaperFromAlt: null,
+			fallbackUrl: null,
+			failedAirports: [{ origin: 'DEN', destination: 'LAX', fallbackUrl: null, daysBefore: [1] }]
+		};
+		const refreshed = await searchFlightsForComp(comp, ['DEN'], 1, true);
+		const retried = await retryFailedAirportsForComp(comp, existing, ['DEN']);
+		const returns = await fetchReturnFlights('LAX', 'DEN', '2025-08-17');
+
+		expect(refreshed.failedAirports).toHaveLength(1);
+		expect(retried.failedAirports).toHaveLength(1);
+		expect(returns.error).toBe('Return flight times are temporarily unavailable.');
+		expect(global.fetch).toHaveBeenCalledTimes(3);
+	});
+});
+
 describe('filterCatchableReturnFlights', () => {
 	it('keeps flights departing at or after cutoffLocal + departureBufferMinutes and drops empty departureTime', () => {
 		const flights = [
@@ -4195,5 +5480,129 @@ describe('paired round-trip return flights & segment hydration', () => {
 
 		const resolved = await resolveOutboundSegments(target, '2026-12-19', '2026-12-21');
 		expect(resolved.segments).toEqual(hydratedSegs);
+	});
+});
+
+describe('departure days that are over', () => {
+	const nearby = ['MSP', 'EAU'].map((iata, i) => ({
+		airport: { iata, name: iata, latitude: 44.9, longitude: -93, city: iata, country: 'US' },
+		distanceKm: 15 + i
+	}));
+	const comp = makeEnrichedCompetition({ start_date: '2026-12-26', end_date: '2026-12-27' });
+	const linkFor = (params: URLSearchParams) =>
+		`https://flights.google.com/${params.get('origin')}-${params.get('destination')}-${params.get('departDate')}`;
+
+	let requested: URLSearchParams[];
+	/** Arrival time for a departure date, or null for "no flights". */
+	let arrival: (departDate: string) => string | null;
+	const requestedDays = () => [...new Set(requested.map((p) => p.get('departDate')))];
+
+	beforeEach(() => {
+		(findNearestAirports as ReturnType<typeof vi.fn>).mockReturnValue(nearby);
+		requested = [];
+		arrival = () => null;
+		global.fetch = vi.fn().mockImplementation(async (url: string) => {
+			const params = new URL(url, 'http://localhost').searchParams;
+			requested.push(params);
+			const arrivalTime = arrival(params.get('departDate')!);
+			const flight = makeFlightResult({
+				origin: params.get('origin')!,
+				destination: params.get('destination')!,
+				arrivalTime: arrivalTime ?? ''
+			});
+			return makeFetchResponse(arrivalTime ? [flight] : [], linkFor(params));
+		});
+	});
+
+	it('counts a day as over only when it has ended in UTC-12', () => {
+		vi.setSystemTime('2026-12-25T11:59:59Z');
+		expect(isDayOverEverywhere('2026-12-24')).toBe(false);
+		vi.setSystemTime('2026-12-25T12:00:00Z');
+		expect(isDayOverEverywhere('2026-12-24')).toBe(true);
+		expect(isDayOverEverywhere('2026-12-25')).toBe(false);
+	});
+
+	it.each([
+		['2026-12-25T11:59:59Z', ['2026-12-25', '2026-12-24']],
+		['2026-12-25T12:00:00Z', ['2026-12-25']]
+	])('at %s searches %j of the 3 days before, and progress reaches the end', async (now, days) => {
+		vi.setSystemTime(now);
+		arrival = (departDate) => `${departDate}T15:00:00`;
+		const progress: number[][] = [];
+		const res = await searchFlightsForComp(comp, ['DEN'], 3, false, (...p) => progress.push(p));
+
+		expect(requestedDays()).toEqual(days);
+		expect(res.primary).not.toBeNull();
+		expect(progress.slice(0, days.length)).toEqual(days.map((_, i) => [i + 1, 3]));
+		expect(progress.at(-1)).toEqual([3, 3]);
+	});
+
+	it('widens a late day-before search only to days that are not over', async () => {
+		vi.setSystemTime('2026-12-24T18:00:00Z');
+		arrival = () => '2026-12-26T23:00:00';
+		const res = await searchFlightsForComp(comp, ['DEN'], 1);
+
+		expect(requestedDays()).toEqual(['2026-12-25', '2026-12-24']);
+		expect(res.primary?.flight.arrivalTime).toBe('2026-12-26T23:00:00');
+	});
+
+	it.each([1, 3])(
+		'searches only the start date for same-day arrival today (%i days before)',
+		async (maxDays) => {
+			vi.setSystemTime('2026-12-26T18:00:00Z');
+			arrival = () => '2026-12-26T23:00:00';
+			const res = await searchFlightsForComp(
+				comp,
+				['DEN', 'COS'],
+				maxDays,
+				false,
+				undefined,
+				undefined,
+				undefined,
+				{ allowSameDayArrival: true }
+			);
+
+			expect(requested).toHaveLength(4);
+			expect(requestedDays()).toEqual(['2026-12-26']);
+			expect(res.primary?.daysBefore).toBe(0);
+		}
+	);
+
+	it.each([1, 3])(
+		'makes one lookup for the Google Flights link when every day is over (%i days before)',
+		async (maxDays) => {
+			vi.setSystemTime('2026-12-26T18:00:00Z');
+			const progress: number[][] = [];
+			const res = await searchFlightsForComp(comp, ['DEN', 'COS'], maxDays, false, (...p) =>
+				progress.push(p)
+			);
+
+			expect(requested).toHaveLength(1);
+			expect(res.primary).toBeNull();
+			expect(res.fallbackUrl).toBe('https://flights.google.com/DEN-MSP-2026-12-25');
+			expect(progress.at(-1)).toEqual(maxDays === 1 ? undefined : [3, 3]);
+		}
+	);
+
+	it('retries failed routes only for days that are not over, and drops the rest', async () => {
+		vi.setSystemTime('2026-12-25T18:00:00Z');
+		const failed = (destination: string, daysBefore: number[]) => ({
+			origin: 'DEN',
+			destination,
+			fallbackUrl: null,
+			daysBefore
+		});
+		const existing: CompFlightData = {
+			primary: null,
+			cheaperAlt: null,
+			cheaperFromAlt: null,
+			fallbackUrl: 'https://flights.google.com/kept',
+			failedAirports: [failed('MSP', [1, 2, 3]), failed('EAU', [2, 3])]
+		};
+		const merged = await retryFailedAirportsForComp(comp, existing, ['DEN']);
+
+		expect(requested.map(linkFor)).toEqual(['https://flights.google.com/DEN-MSP-2026-12-25']);
+		expect(merged.failedAirports).toBeUndefined();
+		expect(merged.fallbackUrl).toBe('https://flights.google.com/kept');
 	});
 });

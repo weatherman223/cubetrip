@@ -73,6 +73,7 @@ npm run build        # Production build
 | `/api/competitions?start=&end=`                             | GET    | Search WCA competitions in a date range (max 90 days) |
 | `/api/wcif/:id`                                             | GET    | Fetch enriched WCIF data for a competition            |
 | `/api/flights?origin=&destination=&departDate=&returnDate=` | GET    | Search flight prices                                  |
+| `/api/flights/cached`                                       | POST   | Cached flight prices for many competitions at once    |
 | `/api/health`                                               | GET    | Health check (DB connectivity + uptime)               |
 
 ## Deployment

@@ -41,6 +41,7 @@
 	import { bookmarks, type BookmarkedComp } from '$lib/stores/bookmarks.svelte';
 	import { haversine, haversineMiles } from '$lib/utils/distance';
 	import { applyLocationFilters } from '$lib/utils/competition-filters';
+	import { trackFareSearches } from '$lib/utils/fare-reuse';
 	import { untrack } from 'svelte';
 	import { SvelteSet, SvelteMap } from 'svelte/reactivity';
 
@@ -449,6 +450,26 @@
 				dirtyComps.delete(c.id);
 			}
 
+			// A country or distance change keeps the fares that are already loaded. This covers
+			// `prefs` and the options below: add any search input that comes from elsewhere.
+			const tracker = trackFareSearches(prefs, (c) => ({
+				activeEvents: activeEventsByComp.get(c.id),
+				leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
+			}));
+			const compsToSearch = searchPool.filter((c) => {
+				const dist = distances.get(c.id);
+				if (dist !== undefined && dist <= prefs.driveableRadius) return false;
+				if (prefs.skipClosedFlights && c.wcif?.registrationStatus === 'closed') return false;
+				return !tracker.canReuse(c, flights.get(c.id));
+			});
+			if (compsToSearch.length === 0) {
+				flightsLoading = false;
+				frozenCostOrder = null;
+				flightDayProgress.clear();
+				routeEvents = [];
+				return;
+			}
+
 			// Snapshot current cost-sort order before loading begins
 			if (sortBy === 'cost') {
 				// eslint-disable-next-line svelte/prefer-svelte-reactivity -- built fully, assigned once, never mutated after
@@ -463,14 +484,17 @@
 			routeEvents = [];
 			const homeAirports = [homeAirport, ...prefs.additionalHomeAirports.map((a) => a.iata)];
 			fetchFlightsForCompetitions(
-				searchPool,
+				compsToSearch,
 				homeAirports,
 				distances,
 				prefs.driveableRadius,
 				(updated) => {
 					// Discard stale results if a newer search has started
 					if (gen === flightGeneration) {
-						for (const [k, v] of updated) flights.set(k, v);
+						for (const [k, v] of updated) {
+							tracker.finish(k, v);
+							flights.set(k, v);
+						}
 					}
 				},
 				prefs.maxDaysBeforeComp,
@@ -495,8 +519,7 @@
 					arrivalBufferMinutes: prefs.arrivalBufferMinutes,
 					departureBufferMinutes: prefs.departureBufferMinutes,
 					getCompOptions: (c) => ({
-						activeEvents: activeEventsByComp.get(c.id),
-						leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
+						...tracker.start(c)
 					}),
 					detailsPending: () => wcifRetriesInFlight
 				}

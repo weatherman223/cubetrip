@@ -91,7 +91,11 @@ describe('GET /api/competitions', () => {
 			{ id: 'TestComp2025', name: 'Test Comp', city: 'Denver', wcif: { some: 'data' } },
 			{ id: 'AnotherComp2025', name: 'Another Comp', city: 'LA', wcif: { other: 'data' } }
 		];
-		vi.mocked(fetchCompetitions).mockResolvedValue(mockComps as any);
+		vi.mocked(fetchCompetitions).mockResolvedValue({
+			competitions: mockComps as any,
+			fetchedAt: '2025-06-30T23:20:00.000Z',
+			complete: true
+		});
 
 		const response = await GET(event({ start: '2025-07-15', end: '2025-08-15' }));
 		expect(response.status).toBe(200);
@@ -101,6 +105,7 @@ describe('GET /api/competitions', () => {
 		expect(body.competitions[1].wcif).toBeNull();
 		expect(body.competitions[0].id).toBe('TestComp2025');
 		expect(body.total).toBe(2);
-		expect(body.fetchedAt).toBeTruthy();
+		// When WCA sent the list, not when this request was answered.
+		expect(body.fetchedAt).toBe('2025-06-30T23:20:00.000Z');
 	});
 });

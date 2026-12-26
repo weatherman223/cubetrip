@@ -2792,6 +2792,69 @@ describe('fetchFlightsForCompetitions', () => {
 			expect(started).toEqual([]);
 		});
 
+		describe('when lookups get no answer', () => {
+			const open = (id: string) => comp(id, details('open'));
+			const flight = makeFlightResult({ origin: 'DEN', destination: 'LAX', price: 199 });
+			const offline = () => Promise.reject(new TypeError('Failed to fetch'));
+
+			it('searches the comp again a minute later, in screen order', async () => {
+				let online = false;
+				global.fetch = vi.fn(() =>
+					online ? Promise.resolve(makeFetchResponse([flight])) : offline()
+				) as typeof fetch;
+				const { started, promise } = run([open('B'), open('A')], () => false, {
+					getRank: () =>
+						new Map([
+							['A', 0],
+							['B', 1]
+						])
+				});
+				await vi.advanceTimersByTimeAsync(20_000);
+				online = true;
+				await vi.advanceTimersByTimeAsync(30_000);
+				expect(started).toHaveLength(2);
+
+				await vi.runAllTimersAsync();
+				const result = await promise;
+				expect(started.slice(-2).map((s) => s.id)).toEqual(['A', 'B']);
+				expect(result.get('A')?.primary?.flight.price).toBe(199);
+				expect(result.get('B')?.primary?.flight.price).toBe(199);
+			});
+
+			it('gives up after the second try', async () => {
+				global.fetch = vi.fn(offline) as typeof fetch;
+				const { started, promise } = run([open('A')], () => false);
+				await vi.runAllTimersAsync();
+				expect((await promise).get('A')?.failedAirports).toHaveLength(2);
+				expect(started).toHaveLength(2);
+			});
+
+			it('keeps the fares of the first try when the second gets none', async () => {
+				let answered = false;
+				global.fetch = vi.fn(() => {
+					if (answered) return offline();
+					answered = true;
+					return Promise.resolve(makeFetchResponse([flight]));
+				}) as typeof fetch;
+				const { started, promise } = run([open('A')], () => false);
+				await vi.runAllTimersAsync();
+				expect((await promise).get('A')?.primary?.flight.price).toBe(199);
+				expect(started).toHaveLength(2);
+			});
+
+			it('does not repeat a comp whose lookups were answered with an error', async () => {
+				global.fetch = vi.fn().mockResolvedValue({
+					ok: false,
+					status: 503,
+					json: async () => ({ fallbackUrl: null })
+				});
+				const { started, promise } = run([open('A')], () => false);
+				await vi.runAllTimersAsync();
+				await promise;
+				expect(started).toHaveLength(1);
+			});
+		});
+
 		describe('screen order', () => {
 			const rankOf = (ids: string[]) => new Map(ids.map((id, i) => [id, i]));
 			const open = (id: string) => comp(id, details('open'));

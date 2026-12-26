@@ -225,15 +225,18 @@ describe('shouldChooseAgain', () => {
 
 describe('afterChoosingAgain', () => {
 	const failedAirports = [{ origin: 'DEN', destination: 'LAX', fallbackUrl: null }];
+	const failedLookups = [{ ...failedAirports[0], daysBefore: [1] }];
 
 	it('says nothing on the card if its flights are the same, and keeps loaded return flights', () => {
-		const before = chosen({ returnItineraries: [makeFlightResult()], failedAirports });
+		const failed = { failedAirports, failedLookups };
+		const before = chosen({ returnItineraries: [makeFlightResult()], ...failed });
 		const result = chosen({ decidingArrivals: { late: `${DAY}T18:00:00` } });
 		const { fares, status } = afterChoosingAgain(before, result);
 		expect(status).toBeNull();
 		expect(fares.returnItineraries).toBe(before.returnItineraries);
 		expect(fares.decidingArrivals).toEqual({ late: `${DAY}T18:00:00` });
 		expect(fares.failedAirports).toBeUndefined();
+		expect(fares.failedLookups).toBeUndefined();
 	});
 
 	it('marks the card if its flights changed, and drops the old return flights', () => {
@@ -243,11 +246,13 @@ describe('afterChoosingAgain', () => {
 	});
 
 	it('keeps the earlier fare with a retry if lookups failed, and is then left alone', () => {
-		const nothingFound = chosen({ primary: null, failedAirports, decidingArrivals: {} });
+		const failed = { failedAirports, failedLookups };
+		const nothingFound = chosen({ primary: null, ...failed, decidingArrivals: {} });
 		const { fares, status } = afterChoosingAgain(chosen(), nothingFound);
 		expect(status).toBe('error');
 		expect(fares.primary).toEqual(chosen().primary);
 		expect(fares.failedAirports).toBe(failedAirports);
+		expect(fares.failedLookups).toBe(failedLookups);
 		expect(isChoiceOutdated(fares, comp(), { activeEvents: ['clock'] })).toBe(false);
 	});
 

@@ -36,6 +36,11 @@ export interface CompFlightData {
 	nearestAirportIata?: string;
 	/** Routes that errored during search (so user can manually refresh) */
 	failedAirports?: FailedAirportProbe[];
+	/**
+	 * Every lookup that errored, one per route and day. Unlike `failedAirports` this includes
+	 * days whose route worked on another day: the fare shown may then be too high.
+	 */
+	failedLookups?: FailedAirportProbe[];
 	itineraries?: AirportFlight[];
 	/** Of all fares found: the latest arrival that counted as in time, and the earliest as late */
 	decidingArrivals?: { inTime?: string; late?: string };

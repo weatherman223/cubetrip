@@ -64,14 +64,16 @@ export function afterChoosingAgain(
 	before: CompFlightData | undefined,
 	result: CompFlightData
 ): { fares: CompFlightData; status: 'done' | 'error' | null } {
-	const { failedAirports } = result;
+	const { failedAirports, failedLookups } = result;
 	if (before?.primary && !result.primary && failedAirports) {
-		return { fares: { ...before, failedAirports, decidingArrivals: undefined }, status: 'error' };
+		const kept = { ...before, failedAirports, failedLookups, decidingArrivals: undefined };
+		return { fares: kept, status: 'error' };
 	}
 	const [old, now] = [before, result].map((d) =>
 		JSON.stringify([d?.primary, d?.cheaperAlt, d?.cheaperFromAlt])
 	);
 	if (old !== now) return { fares: result, status: 'done' };
 	// Return flights loaded in the panel still belong to this outbound flight.
-	return { fares: { ...before, failedAirports: undefined, ...result }, status: null };
+	const noFailures = { failedAirports: undefined, failedLookups: undefined };
+	return { fares: { ...before, ...noFailures, ...result }, status: null };
 }

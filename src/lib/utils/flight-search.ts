@@ -145,6 +145,11 @@ export interface FlightSearchOptions {
 	 */
 	shouldChooseAgain?: (comp: EnrichedCompetition, earlier: CompFlightData) => boolean;
 	departureBufferMinutes?: number;
+	/**
+	 * Lookups that failed before, by competition. The server remembers a failure for a few
+	 * minutes, so these skip its cache. All others still use it.
+	 */
+	retryLookups?: ReadonlyMap<string, FailedAirportProbe[]>;
 	getCompOptions?: (comp: EnrichedCompetition) => {
 		activeEvents?: string[];
 		leaveEarlyLocal?: string | null;
@@ -545,6 +550,7 @@ async function searchSingleDay(
 		fetchFlights?: FetchFlights;
 		currency?: string;
 		maxStops?: number | null;
+		retryLookups?: FailedAirportProbe[];
 		activeEvents?: string[];
 		arrivalBufferMinutes?: number;
 		patient?: boolean;
@@ -562,6 +568,15 @@ async function searchSingleDay(
 	let fallbackUrl: string | null = null;
 	let chunksSinceFirstHit = 0;
 	const canRecordNoInventory = daysBefore >= MIN_DAYS_BEFORE && departDate !== returnDate;
+	// Without a link the failure never came from our server, so it has none on record.
+	const isRetry = (destination: string) =>
+		options?.retryLookups?.some(
+			(p) =>
+				p.fallbackUrl !== null &&
+				p.origin === homeAirport &&
+				p.destination === destination &&
+				p.daysBefore?.includes(daysBefore)
+		) ?? false;
 
 	while (searched < allNearby.length) {
 		if (signal?.aborted) break;
@@ -578,7 +593,7 @@ async function searchSingleDay(
 					a.airport.iata,
 					departDate,
 					returnDate,
-					skipCache,
+					skipCache || isRetry(a.airport.iata),
 					daysBefore,
 					onRouteEvent,
 					ctx,
@@ -721,6 +736,7 @@ export async function searchFlightsForComp(
 		fetchFlights: options?.fetchFlights,
 		currency,
 		maxStops: options?.maxStops,
+		retryLookups: options?.retryLookups?.get(comp.id),
 		activeEvents,
 		arrivalBufferMinutes: options?.arrivalBufferMinutes,
 		patient: options?.patient,
@@ -866,12 +882,15 @@ export async function searchFlightsForComp(
 		};
 	}
 
+	const failedLookups = allFailedProbes.length > 0 ? { failedLookups: allFailedProbes } : {};
+
 	if (allResults.length === 0) {
 		const failedAirports = buildFailedAirports();
 		return {
 			primary: null,
 			cheaperAlt: null,
 			cheaperFromAlt: null,
+			...failedLookups,
 			fallbackUrl: globalFallbackUrl,
 			...(failedAirports.length > 0 ? { failedAirports } : {}),
 			decidingArrivals: {},
@@ -986,6 +1005,7 @@ export async function searchFlightsForComp(
 		cheaperAlt,
 		cheaperFromAlt,
 		fallbackUrl: chosen.primary.fallbackUrl ?? globalFallbackUrl,
+		...failedLookups,
 		nearestAirportIata: chosen.nearestAirportIata,
 		...(failedAirports.length > 0 ? { failedAirports } : {}),
 		decidingArrivals: findDecidingArrivals(allResults, (arrivalTime) =>
@@ -1279,6 +1299,12 @@ export async function retryFailedAirportsForComp(
 			.filter(([routeKey]) => !succeededRoutes.has(routeKey))
 			.map(([, probe]) => probe)
 	];
+	const failedLookups = [
+		...(existing.failedLookups ?? []).filter(
+			(p) => !retriedKeys.has(`${p.origin}:${p.destination}`)
+		),
+		...stillFailedByRoute.values()
+	];
 
 	return {
 		...existing,
@@ -1288,6 +1314,7 @@ export async function retryFailedAirportsForComp(
 		fallbackUrl: nextPrimary?.fallbackUrl ?? existing.fallbackUrl,
 		nearestAirportIata,
 		failedAirports: remainingFailed.length > 0 ? remainingFailed : undefined,
+		failedLookups: failedLookups.length > 0 ? failedLookups : undefined,
 		itineraries,
 		returnDateUsed: returnDate,
 		currency
@@ -1812,4 +1839,58 @@ export async function fetchFlightsForCompetitions(
 	} while (!signal?.aborted && [...priority, ...deferred].some(isWanted));
 
 	return newFlights;
+}
+
+export function getFailedLookups(data: CompFlightData | undefined): FailedAirportProbe[] {
+	return data?.failedLookups ?? data?.failedAirports ?? [];
+}
+
+/**
+ * Search competitions with failed lookups again, the way a normal search does: several at a
+ * time in the order given, with everything that did load coming from the cache.
+ *
+ * Repeating only the failed lookups looks cheaper but isn't. A search that was cut off has
+ * every airport within range on its list, where a normal one stops at the first with flights.
+ * Merging the answers can also leave a dearer fare than a new search would show.
+ */
+export async function searchFailedAgain(
+	comps: EnrichedCompetition[],
+	existing: ReadonlyMap<string, CompFlightData>,
+	homeAirports: string[],
+	maxDaysBeforeComp: number,
+	/** `isNew` is false when nothing was found again and the earlier fare stays. */
+	onResult: (compId: string, result: CompFlightData, isNew: boolean) => void,
+	onRouteEvent?: OnRouteEvent,
+	signal?: AbortSignal,
+	options?: FlightSearchOptions
+): Promise<void> {
+	const before = new Map(comps.map((c) => [c.id, existing.get(c.id)]));
+	const retryLookups = new Map(comps.map((c) => [c.id, getFailedLookups(before.get(c.id))]));
+	const reported = new Map<string, CompFlightData>();
+	await fetchFlightsForCompetitions(
+		comps,
+		homeAirports,
+		new Map(),
+		0,
+		(updated) => {
+			for (const [id, result] of updated) {
+				if (reported.get(id) === result) continue;
+				reported.set(id, result);
+				const earlier = before.get(id);
+				// Failed again: an earlier fare is better than none.
+				if (!result.primary && result.failedLookups && earlier?.primary) {
+					const { failedAirports, failedLookups } = result;
+					onResult(id, { ...earlier, failedAirports, failedLookups }, false);
+				} else {
+					onResult(id, result, true);
+				}
+			}
+		},
+		maxDaysBeforeComp,
+		undefined,
+		false,
+		onRouteEvent,
+		signal,
+		{ ...options, retryLookups }
+	);
 }

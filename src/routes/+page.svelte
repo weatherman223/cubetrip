@@ -41,6 +41,7 @@
 		type UserPreferences
 	} from '$lib/stores/preferences.svelte';
 	import { bookmarks, type BookmarkedComp } from '$lib/stores/bookmarks.svelte';
+	import { afterChoosingAgain, shouldChooseAgain } from '$lib/utils/flight-choice';
 	import { haversine, haversineMiles } from '$lib/utils/distance';
 	import { applyLocationFilters } from '$lib/utils/competition-filters';
 	import { trackFlightRuns } from '$lib/utils/flight-runs';
@@ -516,6 +517,7 @@
 				controller.signal,
 				{
 					currency: prefs.currency,
+					shouldChooseAgain: (c, earlier) => untrack(() => needsNewFlights(c, earlier)),
 					maxStops: prefs.maxStops,
 					allowSameDayArrival: prefs.allowSameDayArrival,
 					allowSameDayReturn: prefs.allowSameDayReturn,
@@ -1190,7 +1192,8 @@
 		retryAllAbortController?.abort();
 	}
 
-	async function regenerateCompFlights(compId: string) {
+	/** `isQuiet`: nobody asked for it, so the card only says something if its flights change. */
+	async function regenerateCompFlights(compId: string, isQuiet = false) {
 		const comp = competitions.find((c) => c.id === compId);
 		const prefs = preferences.current;
 		if (!comp || !prefs.homeAirport) return;
@@ -1206,7 +1209,7 @@
 		const activeEvents = activeEventsByComp.get(compId);
 		const leaveEarlyLocal = leaveEarlyByComp.get(compId) ?? null;
 
-		setRefreshStatus(compId, 'flights');
+		if (!isQuiet) setRefreshStatus(compId, 'flights');
 		try {
 			const result = await searchFlightsForComp(
 				comp,
@@ -1227,14 +1230,10 @@
 					departureBufferMinutes: prefs.departureBufferMinutes
 				}
 			);
-			// A repeat that got no answer, e.g. offline, keeps the earlier fare and offers a retry.
-			const before = flights.get(compId);
-			const failed =
-				before?.withoutDetails && before.primary && !result.primary && result.failedAirports;
-			flights.set(
-				compId,
-				failed ? { ...before, withoutDetails: undefined, failedAirports: failed } : result
-			);
+			const { fares, status } = isQuiet
+				? afterChoosingAgain(flights.get(compId), result)
+				: { fares: result, status: 'done' as const };
+			flights.set(compId, fares);
 			lastSearchedSchedule.set(compId, {
 				activeEventsKey: [...(activeEvents ?? [])].sort().join(','),
 				leaveEarlyLocal
@@ -1258,29 +1257,46 @@
 					});
 				}
 			}
-			setRefreshStatus(compId, failed ? 'error' : 'done');
+			if (!status) return;
+			setRefreshStatus(compId, status);
 		} catch {
 			setRefreshStatus(compId, 'error');
 		}
 		setTimeout(() => setRefreshStatus(compId, null), 2500);
 	}
 
-	// A search that is still running repeats competitions it did without their details by
-	// itself. Once it has ended, they are repeated here, one after another.
+	// The event filter decides which details load and which events count, so a change can
+	// make other flights right for a card that was already searched.
+	function needsNewFlights(c: EnrichedCompetition, data = flights.get(c.id)): boolean {
+		const prefs = preferences.current;
+		return shouldChooseAgain(
+			c,
+			data,
+			{
+				activeEvents: activeEventsByComp.get(c.id),
+				leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null,
+				allowSameDayReturn: prefs.allowSameDayReturn,
+				arrivalBufferMinutes: prefs.arrivalBufferMinutes,
+				departureBufferMinutes: prefs.departureBufferMinutes
+			},
+			{
+				isEdited: dirtyComps.has(c.id),
+				isDriveable: (distances.get(c.id) ?? Infinity) <= prefs.driveableRadius,
+				skipClosed: prefs.skipClosedFlights
+			}
+		);
+	}
+
+	// A search that is still running looks after its own. Once it has ended, they are
+	// searched again here, one after another.
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- only guards against doing one twice
+	const choosingAgain = new Set<string>();
 	$effect(() => {
 		if (flightsLoading) return;
-		const { skipClosedFlights, driveableRadius } = preferences.current;
-		const next = wcifScopedCompetitions.find(
-			(c) =>
-				c.wcif &&
-				flights.get(c.id)?.withoutDetails &&
-				(distances.get(c.id) ?? Infinity) > driveableRadius &&
-				!(skipClosedFlights && c.wcif.registrationStatus === 'closed')
-		);
-		if (!next) return;
-		untrack(() => {
-			if (refreshStatuses.get(next.id) !== 'flights') regenerateCompFlights(next.id);
-		});
+		const id = wcifScopedCompetitions.find((c) => needsNewFlights(c))?.id;
+		if (!id || choosingAgain.has(id)) return;
+		choosingAgain.add(id);
+		untrack(() => regenerateCompFlights(id, true)).finally(() => choosingAgain.delete(id));
 	});
 
 	function backfillOutboundSegments(

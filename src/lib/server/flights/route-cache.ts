@@ -1,4 +1,4 @@
-import { getCacheEntry } from '$lib/server/cache';
+import { getCacheEntry, MAX_STALE, TTL } from '$lib/server/cache';
 import { buildFlightsUrl, encodeFlightSearch } from './protobuf-encoder';
 import type { FlightResult, FlightSearchResult } from './types';
 
@@ -39,12 +39,17 @@ export interface CachedAnswer {
 /**
  * The one place that turns cached rows into an answer. Flights win over "no flights",
  * which wins over a failed scrape. Null means the route has to be looked up.
- * `getLinks` only runs for routes that have an answer.
+ * `getLinks` only runs for routes that have an answer. `acceptStale` also takes an
+ * expired "no flights", marked `stale`: ahead of a failed scrape, so that a failed check
+ * doesn't replace the old answer.
  */
 export function readCachedAnswer(
 	keySuffix: string,
 	getLinks: () => { fallbackUrl: string; roundTripFallbackUrl?: string; pricingMode: string },
-	enrich: (flights: FlightResult[]) => FlightResult[] = (flights) => flights
+	{
+		enrich = (flights) => flights,
+		acceptStale = false
+	}: { enrich?: (flights: FlightResult[]) => FlightResult[]; acceptStale?: boolean } = {}
 ): CachedAnswer | null {
 	const keys = flightCacheKeys(keySuffix);
 	const hit = getCacheEntry<FlightSearchResult>(keys.hit);
@@ -52,7 +57,12 @@ export function readCachedAnswer(
 		const body = { ...hit.value, flights: enrich(hit.value.flights), ...getLinks() };
 		return { status: 200, body, expiresAt: hit.expiresAt };
 	}
-	const empty = getCacheEntry<unknown>(keys.empty);
+	const empty = getCacheEntry<unknown>(keys.empty, acceptStale ? MAX_STALE.FLIGHTS_EMPTY : 0);
+	if (empty && empty.expiresAt < Date.now()) {
+		const fetchedAt = new Date(empty.expiresAt - TTL.FLIGHTS_EMPTY).toISOString();
+		const body = { flights: [], fetchedAt, stale: true, ...getLinks() };
+		return { status: 200, body, expiresAt: empty.expiresAt + MAX_STALE.FLIGHTS_EMPTY };
+	}
 	if (empty) {
 		// The row is `true`, or the time the route was checked.
 		const fetchedAt = typeof empty.value === 'string' ? empty.value : new Date().toISOString();

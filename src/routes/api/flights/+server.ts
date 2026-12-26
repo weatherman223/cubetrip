@@ -39,6 +39,8 @@ const IATA_LIST_RE = /^[A-Z]{3}(,[A-Z]{3}){0,6}$/;
  * `origin` and `destination` can each list several airports (LGA,JFK) in a round trip. That
  * combined search is cached under the whole list, so it never answers for a single route:
  * Google leaves airports off a combined page even when they have flights.
+ * `?stale=1` also accepts an expired "no flights" answer up to 12 hours old, returned with
+ * `stale: true` and its real `fetchedAt`. It never applies to fares.
  * Concurrent requests for the same route are coalesced into a single upstream fetch.
  * Response: { flights: FlightResult[], fetchedAt: string, fallbackUrl: string, roundTripFallbackUrl?: string, pricingMode: 'round-trip-total' | 'one-way' }
  * Errors: 400 (bad params), 429 (queue full), 503 (scrape failure)
@@ -181,7 +183,10 @@ export const GET: RequestHandler = async ({ url }) => {
 
 	if (!skipCache) {
 		const getLinks = () => ({ fallbackUrl, ...rtExtra, pricingMode });
-		const cached = readCachedAnswer(keySuffix, getLinks, enrichFlights);
+		const cached = readCachedAnswer(keySuffix, getLinks, {
+			enrich: enrichFlights,
+			acceptStale: url.searchParams.get('stale') === '1'
+		});
 		if (cached) return json(cached.body, { status: cached.status });
 	}
 

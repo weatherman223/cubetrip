@@ -24,7 +24,7 @@ export interface CachedFlightsRequest {
 	trips: CachedFlightsTrip[];
 }
 
-/** What /api/flights would answer for one route right now, and for how much longer. */
+/** What /api/flights?stale=1 would answer for one route right now, and for how much longer. */
 export interface CachedFlightsAnswer<Body = unknown> {
 	route: string;
 	status: 200 | 503;

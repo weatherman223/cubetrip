@@ -450,15 +450,24 @@
 				dirtyComps.delete(c.id);
 			}
 
-			// Snapshot current cost-sort order before loading begins
-			if (sortBy === 'cost') {
+			// Keep cards in place while fares load
+			const freezeCostOrder = () => {
+				if (sortBy !== 'cost') return;
 				// eslint-disable-next-line svelte/prefer-svelte-reactivity -- built fully, assigned once, never mutated after
 				const order = new Map<string, number>();
 				const sorted = [...searchPool].sort((a, b) => getTravelCost(a) - getTravelCost(b));
 				sorted.forEach((c, i) => order.set(c.id, i));
 				frozenCostOrder = order;
-			}
+			};
+			const finishLoading = () => {
+				if (gen !== flightGeneration) return;
+				flightsLoading = false;
+				frozenCostOrder = null;
+				flightDayProgress.clear();
+				routeEvents = [];
+			};
 
+			freezeCostOrder();
 			flightsLoading = true;
 			firstPrices.clear();
 			flightDayProgress.clear();
@@ -507,16 +516,13 @@
 					getRank: () => untrack(() => fareRank),
 					onFirstPrice: (compId, fare) => {
 						if (gen === flightGeneration) firstPrices.set(compId, fare.flight);
+					},
+					onRecheck: () => {
+						finishLoading();
+						freezeCostOrder();
 					}
 				}
-			).then(() => {
-				if (gen === flightGeneration) {
-					flightsLoading = false;
-					frozenCostOrder = null;
-					flightDayProgress.clear();
-					routeEvents = [];
-				}
-			});
+			).then(finishLoading);
 		});
 
 		return () => {

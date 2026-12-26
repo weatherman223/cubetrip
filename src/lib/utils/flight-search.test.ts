@@ -240,7 +240,8 @@ import {
 	fetchReturnFlights,
 	filterCatchableReturnFlights,
 	retryFailedAirportsForComp,
-	resolveOutboundSegments
+	resolveOutboundSegments,
+	type FlightSearchOptions
 } from './flight-search';
 import { findNearestAirports } from './airport-lookup';
 
@@ -3021,8 +3022,7 @@ describe('fetchFlightsForCompetitions', () => {
 			await vi.advanceTimersByTimeAsync(1000);
 			pending = false;
 			await vi.advanceTimersByTimeAsync(1000);
-			await promise;
-			expect(started.map((s) => s.id)).toEqual(['Reopened']);
+			expect([...(await promise).keys()]).toEqual(['Reopened']);
 		});
 
 		it('abort ends the wait immediately', async () => {
@@ -3507,6 +3507,136 @@ describe('fetchFlightsForCompetitions', () => {
 			await vi.runAllTimersAsync();
 			await stopped.promise;
 			expect(stopped.first).toEqual([]);
+		});
+	});
+
+	describe('with expired answers', () => {
+		const comp = (id: string) =>
+			makeEnrichedCompetition({
+				id,
+				latitude_degrees: 34,
+				longitude_degrees: -118,
+				wcif: {
+					onTheSpotRegistration: false,
+					competitorLimit: 100,
+					competitorCount: 20,
+					registrationStatus: 'open',
+					scheduleStartTime: null,
+					scheduleEndTime: null,
+					venueTimezone: null
+				}
+			});
+		const sfo = makeFlightResult({ origin: 'DEN', destination: 'SFO', price: 150 });
+		const lax = makeFlightResult({ origin: 'DEN', destination: 'LAX', price: 90 });
+		const oldEmpty = () =>
+			({
+				ok: true,
+				json: async () => ({ flights: [], fetchedAt: '2025-08-01T00:00:00Z', stale: true })
+			}) as unknown as Response;
+		const failure = () =>
+			({ ok: false, status: 503, json: async () => ({}) }) as unknown as Response;
+
+		/** SFO has a fare. LAX has an old "no flights", and `lax` when asked again. */
+		function run(
+			comps: ReturnType<typeof comp>[],
+			laxNow: (url: string) => Response,
+			sfoNow: (url: string) => Response = () => makeFetchResponse([sfo]),
+			{ batch = [], ...options }: { batch?: object[] } & FlightSearchOptions = {}
+		) {
+			const urls: string[] = [];
+			global.fetch = vi.fn().mockImplementation(async (url: string) => {
+				if (url === '/api/flights/cached') return new Response(JSON.stringify({ answers: batch }));
+				urls.push(url);
+				if (url.includes('destination=SFO')) return sfoNow(url);
+				return url.includes('stale=1') ? oldEmpty() : laxNow(url);
+			});
+			const log: string[] = [];
+			const updates: Array<Map<string, CompFlightData>> = [];
+			const onRouteEvent = vi.fn(() => void log.push('route'));
+			const promise = fetchFlightsForCompetitions(
+				comps,
+				['DEN'],
+				new Map(comps.map((c) => [c.id, 2000])),
+				500,
+				(m) => {
+					log.push('update');
+					updates.push(m);
+				},
+				1,
+				undefined,
+				true,
+				onRouteEvent,
+				undefined,
+				{ ...options, onRecheck: () => void log.push('recheck') }
+			);
+			return { promise, urls, updates, log };
+		}
+
+		it('shows them first, then updates only the competition whose answer changed', async () => {
+			const a = { ...comp('A'), start_date: '2025-09-20' };
+			// Only this competition's route has flights now.
+			const { promise, updates, log } = run([a, comp('B')], (url) =>
+				makeFetchResponse(url.includes('departDate=2025-09-19') ? [lax] : [])
+			);
+			const result = await promise;
+
+			expect(updates).toHaveLength(3);
+			expect(updates[1].get('A')?.primary?.flight.destination).toBe('SFO');
+			expect([...updates[2].keys()]).toEqual(['A']);
+			expect(result.get('A')?.primary?.flight.destination).toBe('LAX');
+			expect(result.get('B')?.primary?.flight.destination).toBe('SFO');
+			expect(log.slice(log.indexOf('recheck'))).toEqual(['recheck', 'update']);
+		});
+
+		it('asks the second time without accepting expired answers or skipping the cache', async () => {
+			const { promise, urls } = run([comp('A')], () => makeFetchResponse([]));
+			await promise;
+			const asked = urls.map((u) => u.match(/destination=(\w+)/)![1] + /&(stale|nocache)/.test(u));
+			// Only the expired answer is asked for again.
+			expect(asked).toEqual(['LAXtrue', 'SFOtrue', 'LAXfalse']);
+		});
+
+		it('takes them from the batch, but checks them one by one', async () => {
+			const answer = (iata: string, body: object) => ({
+				route: `DEN:${iata}:2025-09-29:2025-10-01`,
+				status: 200,
+				body,
+				expiresInMs: 60_000
+			});
+			const batch = [
+				answer('LAX', { flights: [], fetchedAt: '2025-08-01T00:00:00Z', stale: true }),
+				answer('SFO', { flights: [sfo], fetchedAt: '2025-08-01T00:00:00Z' })
+			];
+			const firstPrice = vi.fn();
+			const a = { ...comp('A'), start_date: '2025-09-30', end_date: '2025-09-30' };
+			const { promise, urls } = run([a], () => makeFetchResponse([lax]), undefined, {
+				batch,
+				onFirstPrice: firstPrice
+			});
+			expect((await promise).get('A')?.primary?.flight.destination).toBe('LAX');
+			// The LAX check, then the search it leads to. None of it from the batch, which is old.
+			expect(urls.map((u) => u.match(/destination=(\w+)/)![1])).toEqual(['LAX', 'LAX', 'SFO']);
+			expect(urls.some((u) => u.includes('stale=1'))).toBe(false);
+			expect(firstPrice).not.toHaveBeenCalled();
+		});
+
+		it('keeps the old answer, without a warning, when the recheck fails', async () => {
+			const { promise, updates } = run([comp('A')], failure);
+			const data = (await promise).get('A');
+			expect(data?.primary?.flight.destination).toBe('SFO');
+			expect(data?.failedAirports).toBeUndefined();
+			expect(updates).toHaveLength(1);
+		});
+
+		it('stops at the first route with flights and searches from there', async () => {
+			const { promise, urls } = run(
+				[comp('A')],
+				() => makeFetchResponse([lax]),
+				(url) => (url.includes('stale=1') ? oldEmpty() : makeFetchResponse([]))
+			);
+			expect((await promise).get('A')?.primary?.flight.destination).toBe('LAX');
+			// Once with the old answer, and once in the search that follows the LAX hit.
+			expect(urls.filter((u) => u.includes('destination=SFO'))).toHaveLength(2);
 		});
 	});
 });

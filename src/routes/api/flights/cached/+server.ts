@@ -92,7 +92,7 @@ function* answerAll(search: CachedFlightsRequest): Generator<void, string> {
 		const route = flightRouteKey(origin, destination, departDate, returnDate);
 		if (answers.has(route)) continue;
 
-		const cached = readCachedAnswer(route + currencyKeySuffix(currency), () => ({
+		const getLinks = () => ({
 			fallbackUrl: googleFlightsUrl(
 				origin,
 				destination,
@@ -102,7 +102,10 @@ function* answerAll(search: CachedFlightsRequest): Generator<void, string> {
 				maxStops
 			),
 			pricingMode: 'round-trip-total'
-		}));
+		});
+		const cached = readCachedAnswer(route + currencyKeySuffix(currency), getLinks, {
+			acceptStale: true
+		});
 		if (!cached) continue;
 		const { status, body, expiresAt } = cached;
 		const expiresInMs = expiresAt - Date.now();
@@ -138,7 +141,7 @@ const lane = createLane();
 /**
  * POST /api/flights/cached
  * Answers many round-trip lookups at once, from the cache only: it never contacts
- * Google. Each answer is what /api/flights would return for that route right now.
+ * Google. Each answer is what /api/flights?stale=1 would return for that route right now.
  * Routes with nothing cached are left out, and the client asks /api/flights for them.
  * Request: CachedFlightsRequest. Response: { answers: CachedFlightsAnswer[] }
  * Errors: 400 (bad request body), 429 (too many of these requests waiting)

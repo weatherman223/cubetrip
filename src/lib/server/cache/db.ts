@@ -77,6 +77,7 @@ const stmtDeleteByKey = db.prepare('DELETE FROM cache WHERE key = ?');
 // Expired answers that can still be shown (see MAX_STALE) stay until they are too old.
 const stmtClean = db.prepare(`
 	DELETE FROM cache WHERE expires_at < @now AND expires_at < @now - CASE
+		WHEN key GLOB 'flights:empty:*' THEN ${MAX_STALE.FLIGHTS_EMPTY}
 		WHEN key GLOB 'wcif:*' AND key NOT GLOB 'wcif:fail:*' THEN ${MAX_STALE.WCIF}
 		ELSE 0
 	END

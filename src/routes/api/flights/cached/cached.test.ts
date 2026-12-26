@@ -79,7 +79,13 @@ describe('POST /api/flights/cached', () => {
 	describe('answers exactly like /api/flights', () => {
 		async function expectSameAnswer(currency?: string, maxStops?: number) {
 			const [origin, destination, departDate, returnDate] = ROUTE.split(':');
-			const params: Record<string, string> = { origin, destination, departDate, returnDate };
+			const params: Record<string, string> = {
+				origin,
+				destination,
+				departDate,
+				returnDate,
+				stale: '1'
+			};
 			if (currency) params.currency = currency;
 			if (maxStops !== undefined) params.maxStops = String(maxStops);
 
@@ -102,6 +108,23 @@ describe('POST /api/flights/cached', () => {
 		it('for a route known to have no flights', async () => {
 			cache(`flights:empty:${ROUTE}`, true);
 			expect((await expectSameAnswer()).flights).toEqual([]);
+		});
+
+		it('for an expired "no flights", until it is too old to use', async () => {
+			cache(`flights:empty:${ROUTE}`, true, 2 * HOUR);
+			cache(`flights:fail:${ROUTE}`, true, 12 * HOUR);
+			vi.advanceTimersByTime(3 * HOUR);
+			expect(await expectSameAnswer()).toMatchObject({
+				flights: [],
+				stale: true,
+				fetchedAt: NOW.toISOString()
+			});
+			const [{ expiresInMs }] = await getAnswers();
+			expect(expiresInMs).toBe(9 * HOUR);
+			vi.advanceTimersByTime(expiresInMs);
+			expect((await getAnswers())[0].status).toBe(200);
+			vi.advanceTimersByTime(1);
+			expect(await getAnswers()).toEqual([]);
 		});
 
 		it('for a route whose last lookup failed', async () => {
@@ -163,8 +186,8 @@ describe('POST /api/flights/cached', () => {
 				const kind = pick(['', 'empty:', 'fail:'] as const);
 				const back = pick(['2027-01-11', '2027-01-12', 'oneway']);
 				const route = [pick(origins), pick(airports), pick(departDates), back].join(':');
-				// Expired, expiring at this very moment, or still valid.
-				const ttl = pick([-1, 0, HOUR]);
+				// Too old to use, expired, expiring at this very moment, or still valid.
+				const ttl = pick([-11 * HOUR, -1, 0, HOUR]);
 				cache(`flights:${kind}${route}${pick(['', ':EUR'])}`, pick<unknown>(values[kind]), ttl);
 			}
 			const currency = pick(['USD', 'EUR']);
@@ -178,7 +201,7 @@ describe('POST /api/flights/cached', () => {
 				for (const destination of airports.filter((a) => a !== origin))
 					for (const departDate of departDates) {
 						const route = [origin, destination, departDate, returnDate].join(':');
-						const params = { origin, destination, departDate, returnDate, currency };
+						const params = { origin, destination, departDate, returnDate, currency, stale: '1' };
 						const stops: Record<string, string> =
 							maxStops === undefined ? {} : { maxStops: String(maxStops) };
 						vi.mocked(flightProvider.searchFlights).mockClear();

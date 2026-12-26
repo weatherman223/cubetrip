@@ -18,5 +18,7 @@ export const TTL = {
  */
 export const MAX_STALE = {
 	// Up to 24 hours old.
-	WCIF: 24 * 60 * 60 * 1000 - TTL.WCIF
+	WCIF: 24 * 60 * 60 * 1000 - TTL.WCIF,
+	// Up to 12 hours old, as long as a fare.
+	FLIGHTS_EMPTY: TTL.FLIGHTS - TTL.FLIGHTS_EMPTY
 };

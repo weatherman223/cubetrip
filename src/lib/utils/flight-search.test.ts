@@ -2759,6 +2759,33 @@ describe('fetchFlightsForCompetitions', () => {
 			expect(Math.max(...sizes)).toBeLessThan(30);
 		});
 
+		it('asks for competitions in screen order when the search is given one', async () => {
+			serve(() => true);
+			const comps = makeComps(3);
+			comps.forEach((c, i) => (c.start_date = `2025-08-1${i}`));
+			const rank = new Map(comps.map((c, i) => [c.id, -i]));
+			const options = { getRank: () => rank } as Parameters<typeof fetchFlightsForCompetitions>[10];
+			const distances = new Map(comps.map((c) => [c.id, 2000]));
+			await fetchFlightsForCompetitions(
+				comps,
+				['DEN'],
+				distances,
+				500,
+				vi.fn(),
+				3,
+				undefined,
+				false,
+				undefined,
+				undefined,
+				options
+			);
+			const [, init] = vi.mocked(global.fetch).mock.calls[0];
+			const { trips } = JSON.parse(init!.body as string);
+			// The competition being searched always comes first, then the order on screen.
+			const dates = trips.map((t: { startDate: string }) => t.startDate);
+			expect(dates.slice(1)).toEqual([...dates.slice(1)].sort().reverse());
+		});
+
 		it('does not pause in a hidden tab, where timers are slowed down', async () => {
 			vi.stubGlobal('document', { hidden: true });
 			try {

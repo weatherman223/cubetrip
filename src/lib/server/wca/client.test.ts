@@ -356,11 +356,12 @@ describe('fetchCompetitions reusing a wider list', () => {
 		expect(asked()).toEqual(['2027-01-01..2027-01-31']);
 	});
 
-	it('asks WCA when a competition runs past the end date', async () => {
+	it('leaves out competitions that run past the end date, as WCA does', async () => {
 		await fetchCompetitions(MONTH);
-		await fetchCompetitions({ start: '2027-01-08', end: '2027-01-09' });
+		const list = await fetchCompetitions({ start: '2027-01-08', end: '2027-01-09' });
 
-		expect(asked()).toEqual(['2027-01-01..2027-01-31', '2027-01-08..2027-01-09']);
+		expect(ids(list)).toEqual(['SaturdayA']);
+		expect(asked()).toEqual(['2027-01-01..2027-01-31']);
 	});
 
 	it('keeps the age of the wider list, and stops using it after its hour', async () => {

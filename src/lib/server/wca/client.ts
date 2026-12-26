@@ -173,19 +173,17 @@ export interface CompetitionList {
 // a wider one. In memory only: after a restart, narrower searches just ask WCA again.
 let savedLists: Array<{ key: string; start: string; end: string; savedAt: number }> = [];
 
-/** Answer a search from a saved list with wider dates, if that is sure to match WCA's own answer. */
+/** Answer a search from a saved list with wider dates. */
 function reuseWiderList(start: string, end: string): CompetitionList | null {
 	const wider = savedLists.findLast((list) => list.start <= start && list.end >= end);
 	const saved = wider && getCache<CompetitionList>(wider.key);
 	if (!saved?.complete) return null;
 
-	// WCA leaves out competitions that began before the start date, even if still running.
+	// WCA's own rule: only competitions that both start and end within the dates. See `self.search`:
+	// https://github.com/thewca/worldcubeassociation.org/blob/main/app/models/competition.rb
 	const competitions = saved.competitions.filter(
-		(comp) => comp.start_date >= start && comp.start_date <= end
+		(comp) => comp.start_date >= start && comp.end_date <= end
 	);
-	// Whether it also leaves out ones that run past the end date is unconfirmed, so ask it.
-	if (competitions.some((comp) => comp.end_date > end)) return null;
-
 	return { ...saved, competitions };
 }
 

@@ -13,6 +13,7 @@
 		isDriveable = false,
 		unit = 'miles',
 		cheapestFlight = null,
+		firstPrice = null,
 		flightFetchedAt = null,
 		flightDaysBefore = null,
 		cheaperAltFlight = null,
@@ -44,6 +45,8 @@
 		isDriveable?: boolean;
 		unit?: string;
 		cheapestFlight?: FlightResult | null;
+		/** A real fare, but not the final answer. Shown only while there is no cheapestFlight. */
+		firstPrice?: FlightResult | null;
 		flightFetchedAt?: string | null;
 		flightDaysBefore?: number | null;
 		cheaperAltFlight?: FlightResult | null;
@@ -128,6 +131,16 @@
 		return false;
 	}
 </script>
+
+{#snippet firstPriceLines(flight: FlightResult)}
+	<p class="font-mono text-lg font-bold text-slate-500">
+		{formatMoney(flight.price, currency)}
+		{#if flightLoading}<span class="text-[9px] font-semibold tracking-wider">SO FAR</span>{/if}
+	</p>
+	<p class="font-mono text-[9px] font-semibold text-slate-500">
+		{flight.origin} → {flight.destination}
+	</p>
+{/snippet}
 
 <article
 	class="group relative overflow-hidden rounded-xl shadow-lg transition-all duration-300 hover:shadow-xl {isDriveable
@@ -473,9 +486,16 @@
 					</div>
 				{:else if flightLoading && !isDriveable}
 					<div class="text-center">
+						{#if firstPrice}{@render firstPriceLines(firstPrice)}{/if}
 						<span class="fare-dot mr-1 inline-block h-1.5 w-1.5 rounded-full bg-airline-amber"
 						></span>
-						<p class="font-mono text-[9px] tracking-wider text-airline-amber/70">SEARCHING FARES</p>
+						<p
+							class="font-mono text-[9px] tracking-wider {firstPrice
+								? 'text-airline-amber-dark'
+								: 'text-airline-amber/70'}"
+						>
+							{firstPrice ? 'STILL CHECKING' : 'SEARCHING FARES'}
+						</p>
 						{#if flightDayProgress && flightDayProgress.totalDays > 1}
 							<p class="mt-0.5 font-mono text-[8px] tracking-wider text-slate-400">
 								DAY {flightDayProgress.daysCompleted} OF {flightDayProgress.totalDays}
@@ -484,6 +504,12 @@
 					</div>
 				{:else if !isDriveable && !cheapestFlight && (flightFallbackUrl || failedDestinations.length > 0)}
 					<div class="text-center">
+						{#if firstPrice}
+							{@render firstPriceLines(firstPrice)}
+							<p class="mb-1 font-mono text-[9px] tracking-wider text-airline-amber-dark">
+								NOT CONFIRMED
+							</p>
+						{/if}
 						{#if failedDestinations.length > 0}
 							<p class="font-mono text-[8px] font-semibold text-airline-amber-dark">
 								⚠ {failedDestinations.slice(0, 3).join(', ')}{failedDestinations.length > 3
@@ -509,7 +535,7 @@
 							{:else}
 								<p class="mb-1 text-[8px] text-slate-500">Manually refresh to retry</p>
 							{/if}
-						{:else}
+						{:else if !firstPrice}
 							<p class="mb-1 text-[9px] text-slate-400">Prices unavailable</p>
 						{/if}
 						{#if flightFallbackUrl}

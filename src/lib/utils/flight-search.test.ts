@@ -233,6 +233,7 @@ import {
 	searchFlightsForComp,
 	fetchFlightsForCompetitions,
 	isFlightLate,
+	isDayOverEverywhere,
 	computeTargetReturnDate,
 	selectFilteredFlight,
 	fetchReturnFlights,
@@ -252,6 +253,15 @@ function makeFetchResponse(flights: ReturnType<typeof makeFlightResult>[], fallb
 		})
 	} as unknown as Response;
 }
+
+// Before the dates in every fixture, so that no departure day counts as over.
+beforeEach(() => {
+	vi.useFakeTimers({ now: new Date('2025-08-01T00:00:00Z'), toFake: ['Date'] });
+});
+
+afterEach(() => {
+	vi.useRealTimers();
+});
 
 describe('shiftDate', () => {
 	it('normal subtract: 2025-06-15 - 1 = 2025-06-14', () => {
@@ -4502,5 +4512,129 @@ describe('paired round-trip return flights & segment hydration', () => {
 
 		const resolved = await resolveOutboundSegments(target, '2026-12-19', '2026-12-21');
 		expect(resolved.segments).toEqual(hydratedSegs);
+	});
+});
+
+describe('departure days that are over', () => {
+	const nearby = ['MSP', 'EAU'].map((iata, i) => ({
+		airport: { iata, name: iata, latitude: 44.9, longitude: -93, city: iata, country: 'US' },
+		distanceKm: 15 + i
+	}));
+	const comp = makeEnrichedCompetition({ start_date: '2026-12-26', end_date: '2026-12-27' });
+	const linkFor = (params: URLSearchParams) =>
+		`https://flights.google.com/${params.get('origin')}-${params.get('destination')}-${params.get('departDate')}`;
+
+	let requested: URLSearchParams[];
+	/** Arrival time for a departure date, or null for "no flights". */
+	let arrival: (departDate: string) => string | null;
+	const requestedDays = () => [...new Set(requested.map((p) => p.get('departDate')))];
+
+	beforeEach(() => {
+		(findNearestAirports as ReturnType<typeof vi.fn>).mockReturnValue(nearby);
+		requested = [];
+		arrival = () => null;
+		global.fetch = vi.fn().mockImplementation(async (url: string) => {
+			const params = new URL(url, 'http://localhost').searchParams;
+			requested.push(params);
+			const arrivalTime = arrival(params.get('departDate')!);
+			const flight = makeFlightResult({
+				origin: params.get('origin')!,
+				destination: params.get('destination')!,
+				arrivalTime: arrivalTime ?? ''
+			});
+			return makeFetchResponse(arrivalTime ? [flight] : [], linkFor(params));
+		});
+	});
+
+	it('counts a day as over only when it has ended in UTC-12', () => {
+		vi.setSystemTime('2026-12-25T11:59:59Z');
+		expect(isDayOverEverywhere('2026-12-24')).toBe(false);
+		vi.setSystemTime('2026-12-25T12:00:00Z');
+		expect(isDayOverEverywhere('2026-12-24')).toBe(true);
+		expect(isDayOverEverywhere('2026-12-25')).toBe(false);
+	});
+
+	it.each([
+		['2026-12-25T11:59:59Z', ['2026-12-25', '2026-12-24']],
+		['2026-12-25T12:00:00Z', ['2026-12-25']]
+	])('at %s searches %j of the 3 days before, and progress reaches the end', async (now, days) => {
+		vi.setSystemTime(now);
+		arrival = (departDate) => `${departDate}T15:00:00`;
+		const progress: number[][] = [];
+		const res = await searchFlightsForComp(comp, ['DEN'], 3, false, (...p) => progress.push(p));
+
+		expect(requestedDays()).toEqual(days);
+		expect(res.primary).not.toBeNull();
+		expect(progress.slice(0, days.length)).toEqual(days.map((_, i) => [i + 1, 3]));
+		expect(progress.at(-1)).toEqual([3, 3]);
+	});
+
+	it('widens a late day-before search only to days that are not over', async () => {
+		vi.setSystemTime('2026-12-24T18:00:00Z');
+		arrival = () => '2026-12-26T23:00:00';
+		const res = await searchFlightsForComp(comp, ['DEN'], 1);
+
+		expect(requestedDays()).toEqual(['2026-12-25', '2026-12-24']);
+		expect(res.primary?.flight.arrivalTime).toBe('2026-12-26T23:00:00');
+	});
+
+	it.each([1, 3])(
+		'searches only the start date for same-day arrival today (%i days before)',
+		async (maxDays) => {
+			vi.setSystemTime('2026-12-26T18:00:00Z');
+			arrival = () => '2026-12-26T23:00:00';
+			const res = await searchFlightsForComp(
+				comp,
+				['DEN', 'COS'],
+				maxDays,
+				false,
+				undefined,
+				undefined,
+				undefined,
+				{ allowSameDayArrival: true }
+			);
+
+			expect(requested).toHaveLength(4);
+			expect(requestedDays()).toEqual(['2026-12-26']);
+			expect(res.primary?.daysBefore).toBe(0);
+		}
+	);
+
+	it.each([1, 3])(
+		'makes one lookup for the Google Flights link when every day is over (%i days before)',
+		async (maxDays) => {
+			vi.setSystemTime('2026-12-26T18:00:00Z');
+			const progress: number[][] = [];
+			const res = await searchFlightsForComp(comp, ['DEN', 'COS'], maxDays, false, (...p) =>
+				progress.push(p)
+			);
+
+			expect(requested).toHaveLength(1);
+			expect(res.primary).toBeNull();
+			expect(res.fallbackUrl).toBe('https://flights.google.com/DEN-MSP-2026-12-25');
+			expect(progress.at(-1)).toEqual(maxDays === 1 ? undefined : [3, 3]);
+		}
+	);
+
+	it('retries failed routes only for days that are not over, and drops the rest', async () => {
+		vi.setSystemTime('2026-12-25T18:00:00Z');
+		const failed = (destination: string, daysBefore: number[]) => ({
+			origin: 'DEN',
+			destination,
+			fallbackUrl: null,
+			daysBefore
+		});
+		const existing: CompFlightData = {
+			primary: null,
+			cheaperAlt: null,
+			cheaperFromAlt: null,
+			fallbackUrl: 'https://flights.google.com/kept',
+			failedAirports: [failed('MSP', [1, 2, 3]), failed('EAU', [2, 3])]
+		};
+		const merged = await retryFailedAirportsForComp(comp, existing, ['DEN']);
+
+		expect(requested.map(linkFor)).toEqual(['https://flights.google.com/DEN-MSP-2026-12-25']);
+		expect(merged.failedAirports).toBeUndefined();
+		expect(merged.fallbackUrl).toBe('https://flights.google.com/kept');
 	});
 });

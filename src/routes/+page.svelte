@@ -41,6 +41,7 @@
 	import { bookmarks, type BookmarkedComp } from '$lib/stores/bookmarks.svelte';
 	import { haversine, haversineMiles } from '$lib/utils/distance';
 	import { applyLocationFilters } from '$lib/utils/competition-filters';
+	import { trackFlightRuns } from '$lib/utils/flight-runs';
 	import { untrack } from 'svelte';
 	import { SvelteSet, SvelteMap } from 'svelte/reactivity';
 
@@ -273,6 +274,7 @@
 	// expansion, not on in-place wcif mutations. A generation counter discards
 	// stale callbacks when a new search or filter change supersedes the run.
 	let retryKey = '';
+	let retryPool = '';
 	let retryGeneration = 0;
 	let wcifAbortController: AbortController | null = null;
 	// Tracks whether WCIF retries are currently running. Used to hide the WCIF
@@ -409,6 +411,7 @@
 	let searchGeneration = $state(0);
 	let flightGeneration = 0;
 	let flightAbortController: AbortController | null = null;
+	let searchNewlyShown: (() => void) | null = null;
 
 	// Keyed via $derived so non-search changes (e.g. sortBy, unit, allowPartial,
 	// flights.set) produce the same string and don't tear down an active search.
@@ -421,7 +424,8 @@
 		// Scope flight search to comps the user can actually see — country/distance
 		// filters fully exclude comps from the UI, so probing flights for them
 		// (e.g. COS → Bogotá when the user picked North America only) wastes the
-		// queue and pollutes the live search feed.
+		// queue and pollutes the live search feed. The event filter is left out: the
+		// search reads it as it goes (see flightScope), so changing it restarts nothing.
 		const searchPool = locationFilteredCompetitions;
 		if (searchPool.length === 0) return '';
 		const additionalIatas = prefs.additionalHomeAirports.map((a) => a.iata).join(',');
@@ -434,18 +438,20 @@
 		const controller = new AbortController();
 		flightAbortController = controller;
 		const gen = ++flightGeneration;
+		const runs = trackFlightRuns(untrack(() => locationFilteredCompetitions));
 
-		untrack(() => {
+		const search = () => {
 			const prefs = preferences.current;
 			const homeAirport = prefs.homeAirport;
 			if (!homeAirport) return;
-			const searchPool = locationFilteredCompetitions;
 
-			for (const c of searchPool) {
+			const noteSchedule = (c: EnrichedCompetition) =>
 				lastSearchedSchedule.set(c.id, {
 					activeEventsKey: [...(activeEventsByComp.get(c.id) ?? [])].sort().join(','),
 					leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
 				});
+			for (const c of runs.unsearched) {
+				noteSchedule(c);
 				dirtyComps.delete(c.id);
 			}
 
@@ -453,7 +459,9 @@
 			if (sortBy === 'cost') {
 				// eslint-disable-next-line svelte/prefer-svelte-reactivity -- built fully, assigned once, never mutated after
 				const order = new Map<string, number>();
-				const sorted = [...searchPool].sort((a, b) => getTravelCost(a) - getTravelCost(b));
+				const sorted = [...locationFilteredCompetitions].sort(
+					(a, b) => getTravelCost(a) - getTravelCost(b)
+				);
 				sorted.forEach((c, i) => order.set(c.id, i));
 				frozenCostOrder = order;
 			}
@@ -463,7 +471,7 @@
 			routeEvents = [];
 			const homeAirports = [homeAirport, ...prefs.additionalHomeAirports.map((a) => a.iata)];
 			fetchFlightsForCompetitions(
-				searchPool,
+				runs.unsearched,
 				homeAirports,
 				distances,
 				prefs.driveableRadius,
@@ -494,23 +502,37 @@
 					allowSameDayReturn: prefs.allowSameDayReturn,
 					arrivalBufferMinutes: prefs.arrivalBufferMinutes,
 					departureBufferMinutes: prefs.departureBufferMinutes,
-					getCompOptions: (c) => ({
-						activeEvents: activeEventsByComp.get(c.id),
-						leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
-					}),
-					detailsPending: () => wcifRetriesInFlight
+					getCompOptions: (c) => {
+						// The event filter can have changed since the search started
+						noteSchedule(c);
+						return {
+							activeEvents: activeEventsByComp.get(c.id),
+							leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
+						};
+					},
+					detailsPending: () => wcifRetriesInFlight,
+					isWanted: (c) => flightScope.has(c.id)
 				}
-			).then(() => {
+			).then((found) => {
 				if (gen === flightGeneration) {
+					runs.finish(found, flightScope);
 					flightsLoading = false;
 					frozenCostOrder = null;
 					flightDayProgress.clear();
 					routeEvents = [];
 				}
 			});
-		});
+		};
+		untrack(search);
+		searchNewlyShown = () => {
+			if (!runs.startNext(flightScope, flights)) return;
+			// The new run retries failed lookups itself
+			retryAllAbortController?.abort();
+			search();
+		};
 
 		return () => {
+			searchNewlyShown = null;
 			controller.abort();
 			if (flightAbortController === controller) {
 				flightAbortController = null;
@@ -552,12 +574,21 @@
 		);
 	});
 
+	// Flights are searched for what the event filter shows, plus the competition in the drawer.
+	const flightScope = $derived(new Set([...wcifScopedCompetitions.map((c) => c.id), drawerCompId]));
+
 	$effect(() => {
 		if (!hasSearched || loading || competitions.length === 0) return;
 		const scoped = wcifScopedCompetitions;
 		const key = `${searchGeneration}:${scoped.map((c) => c.id).join(',')}`;
 		if (key === retryKey) return;
 		retryKey = key;
+
+		// If only the event filter changed after the details were in, don't close the gate on the
+		// flight search: it goes on, and each competition waits for its own details.
+		const pool = `${searchGeneration}:${locationFilteredCompetitions.map((c) => c.id).join(',')}`;
+		if (pool === retryPool && !wcifAbortController) flightsReleased = true;
+		retryPool = pool;
 
 		wcifAbortController?.abort();
 		wcifAbortController = null;
@@ -596,6 +627,13 @@
 				if (wcifAbortController === controller) wcifAbortController = null;
 			}
 		});
+	});
+
+	// Search what the event filter hid during the last search and shows now. Placed after the
+	// effect above, which marks their details as loading, so that the search waits for those.
+	$effect(() => {
+		void flightScope;
+		untrack(() => searchNewlyShown?.());
 	});
 
 	// Filter + sort
@@ -784,13 +822,14 @@
 	// → flights.set), so these derivations react without extra wiring.
 	const wcifLoaded = $derived(wcifScopedCompetitions.filter((c) => c.wcif !== null).length);
 	const wcifTotal = $derived(wcifScopedCompetitions.length);
-	const nonDriveableCount = $derived(
-		locationFilteredCompetitions.filter((c) => {
+	const nonDriveable = $derived(
+		wcifScopedCompetitions.filter((c) => {
 			const dist = distances.get(c.id);
 			return dist === undefined || dist > preferences.current.driveableRadius;
-		}).length
+		})
 	);
-	const flightsResolved = $derived(flights.size);
+	const nonDriveableCount = $derived(nonDriveable.length);
+	const flightsResolved = $derived(nonDriveable.filter((c) => flights.has(c.id)).length);
 	const flightModeSubtitle = $derived.by(() => {
 		const p = preferences.current;
 		if (p.maxDaysBeforeComp === 1) {
@@ -854,6 +893,7 @@
 		// onUpdate callbacks can't clobber the new competitions array.
 		retryGeneration++;
 		retryKey = '';
+		retryPool = '';
 		wcifRetriesInFlight = false;
 		flightsReleased = false;
 		try {

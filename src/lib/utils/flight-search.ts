@@ -122,6 +122,11 @@ export interface FlightSearchOptions {
 	 * wait their turn instead of being searched without a schedule or status.
 	 */
 	detailsPending?: () => boolean;
+	/**
+	 * Read at every pick, so a filter can change while the search runs. Competitions it
+	 * rejects are left alone, and the search ends once no other ones remain.
+	 */
+	isWanted?: (comp: EnrichedCompetition) => boolean;
 }
 
 /**
@@ -1362,21 +1367,29 @@ export async function fetchFlightsForCompetitions(
 
 	const newFlights = new Map<string, CompFlightData>();
 
+	const isWanted = (c: EnrichedCompetition) => options?.isWanted?.(c) ?? true;
+	let searching = 0;
+
 	const takeNext = async (bucket: EnrichedCompetition[]): Promise<EnrichedCompetition | null> => {
 		while (bucket.length > 0 && !signal?.aborted) {
-			let idx = bucket.findIndex((c) => c.wcif !== null);
+			// The filter now shows others that go before the closed ones.
+			if (bucket === deferred && priority.some(isWanted)) return null;
+			// While others are still busy the filter can change, and that needs every worker.
+			if (searching === 0 && !bucket.some(isWanted)) return null;
+			let idx = bucket.findIndex((c) => isWanted(c) && c.wcif !== null);
 			if (idx === -1) {
-				if (options?.detailsPending?.()) {
+				if (options?.detailsPending?.() || !bucket.some(isWanted)) {
 					await abortableSleep(DETAILS_POLL_MS, signal);
 					continue;
 				}
-				idx = 0;
+				idx = bucket.findIndex(isWanted);
 			}
 			const [comp] = bucket.splice(idx, 1);
 			if (bucket === priority && isClosed(comp)) {
 				if (!skipClosed) deferred.push(comp);
 				continue;
 			}
+			searching++;
 			return comp;
 		}
 		return null;
@@ -1405,15 +1418,19 @@ export async function fetchFlightsForCompetitions(
 					onUpdate(new Map(newFlights));
 				} catch {
 					if (signal?.aborted) return;
+				} finally {
+					searching--;
 				}
 			}
 		});
 		await Promise.all(workers);
 	};
 
-	await runPhase(priority);
-	if (signal?.aborted) return newFlights;
-	await runPhase(deferred);
+	do {
+		await runPhase(priority);
+		if (signal?.aborted) return newFlights;
+		await runPhase(deferred);
+	} while (!signal?.aborted && priority.some(isWanted));
 
 	return newFlights;
 }

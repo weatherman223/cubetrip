@@ -2783,6 +2783,116 @@ describe('fetchFlightsForCompetitions', () => {
 			expect(started).toEqual([]);
 		});
 	});
+
+	describe('with an event filter (isWanted)', () => {
+		const comp = (id: string, registrationStatus: 'open' | 'closed' = 'open') =>
+			makeEnrichedCompetition({
+				id,
+				latitude_degrees: 34,
+				longitude_degrees: -118,
+				wcif: {
+					onTheSpotRegistration: false,
+					competitorLimit: 100,
+					competitorCount: 20,
+					registrationStatus,
+					scheduleStartTime: null,
+					scheduleEndTime: null,
+					venueTimezone: null
+				}
+			});
+		const comps = (prefix: string, count: number) =>
+			Array.from({ length: count }, (_, i) => comp(`${prefix}${i}`));
+
+		/** Every competition takes one lookup of `lookupMs`. */
+		const lookupMs = 1000;
+		function run(pool: ReturnType<typeof comp>[], isWanted: (id: string) => boolean) {
+			const started: string[] = [];
+			const promise = fetchFlightsForCompetitions(
+				pool,
+				['DEN'],
+				new Map(pool.map((c) => [c.id, 2000])),
+				500,
+				vi.fn(),
+				1,
+				undefined,
+				false,
+				(event) => {
+					if (event.kind === 'start') started.push(event.compId);
+				},
+				undefined,
+				{ isWanted: (c) => isWanted(c.id) }
+			);
+			return { started, promise };
+		}
+
+		beforeEach(() => {
+			vi.useFakeTimers();
+			(findNearestAirports as ReturnType<typeof vi.fn>).mockReturnValue([
+				{ airport: { iata: 'LAX', latitude: 33.94, longitude: -118.41 }, distanceKm: 50 }
+			]);
+			const flight = makeFlightResult({ origin: 'DEN', destination: 'LAX', price: 199 });
+			global.fetch = vi.fn().mockImplementation(async () => {
+				await new Promise((resolve) => setTimeout(resolve, lookupMs));
+				return makeFetchResponse([flight]);
+			});
+		});
+
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		it('searches only wanted competitions and ends without the others', async () => {
+			const { started, promise } = run([comp('Hidden'), comp('Shown')], (id) => id === 'Shown');
+			await vi.advanceTimersByTimeAsync(lookupMs + 500);
+			expect([...(await promise).keys()]).toEqual(['Shown']);
+			expect(started).toEqual(['Shown']);
+		});
+
+		it('ends at once when nothing is wanted', async () => {
+			const { promise } = run(comps('Hidden', 3), () => false);
+			expect((await promise).size).toBe(0);
+			expect(global.fetch).not.toHaveBeenCalled();
+		});
+
+		it('searches competitions that become wanted, with all its workers', async () => {
+			let wanted = 'Shown';
+			const { started, promise } = run([comp('Shown'), ...comps('Later', 4)], (id) =>
+				id.startsWith(wanted)
+			);
+			await vi.advanceTimersByTimeAsync(100);
+			expect(started).toEqual(['Shown']);
+
+			wanted = 'Later';
+			await vi.advanceTimersByTimeAsync(500);
+			expect(started).toEqual(['Shown', 'Later0', 'Later1', 'Later2', 'Later3']);
+
+			await vi.advanceTimersByTimeAsync(lookupMs + 500);
+			expect((await promise).size).toBe(5);
+		});
+
+		it('finishes competitions already being searched when they are no longer wanted', async () => {
+			let isWanted = true;
+			const { started, promise } = run(comps('Comp', 7), () => isWanted);
+			await vi.advanceTimersByTimeAsync(100);
+			isWanted = false;
+			await vi.advanceTimersByTimeAsync(lookupMs + 500);
+			expect((await promise).size).toBe(5);
+			expect(started).toHaveLength(5);
+		});
+
+		it('searches open competitions that become wanted before the remaining closed ones', async () => {
+			let wanted = 'Closed';
+			const closed = Array.from({ length: 7 }, (_, i) => comp(`Closed${i}`, 'closed'));
+			const { started, promise } = run([...closed, comp('Open')], (id) => id.startsWith(wanted));
+			await vi.advanceTimersByTimeAsync(100);
+			expect(started).toHaveLength(5);
+
+			wanted = '';
+			await vi.advanceTimersByTimeAsync(lookupMs * 4);
+			expect((await promise).size).toBe(8);
+			expect(started.slice(5)).toEqual(['Open', 'Closed5', 'Closed6']);
+		});
+	});
 });
 
 describe('isFlightLate — event-aware & arrival buffer', () => {

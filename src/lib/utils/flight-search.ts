@@ -175,6 +175,11 @@ export interface FlightSearchOptions {
 	onStale?: (freshUrl: string) => void;
 	/** Every competition has been searched. Only checking expired answers again is left. */
 	onRecheck?: () => void;
+	/**
+	 * Read at every pick, so a filter can change while the search runs. Competitions it
+	 * rejects are left alone, and the search ends once no other ones remain.
+	 */
+	isWanted?: (comp: EnrichedCompetition) => boolean;
 }
 
 /**
@@ -1645,7 +1650,8 @@ export async function fetchFlightsForCompetitions(
 
 	/** The competition to look up a first price for, or null if a full search should go first. */
 	const takeForFirstPrice = (): EnrichedCompetition | null => {
-		if (lookupsTakeTime === false) return null;
+		// What the filter shows by the time of the rechecks is up to the next search.
+		if (rechecking || lookupsTakeTime === false) return null;
 		const maxMisses = firstPricesWork ? MAX_FIRST_PRICE_MISSES : MAX_FIRST_PRICE_MISSES_AT_START;
 		if (firstPriceMisses + firstPricesInFlight >= maxMisses) return null;
 		const rank = options?.getRank?.();
@@ -1712,14 +1718,27 @@ export async function fetchFlightsForCompetitions(
 
 	const isReady = (c: EnrichedCompetition) => c.wcif !== null && !(rechecking && c.wcif.staleFrom);
 
+	// Everything searched is checked again, whatever the filter shows by then.
+	const isWanted = (c: EnrichedCompetition) => rechecking || (options?.isWanted?.(c) ?? true);
+	let searching = 0;
+
 	const takeNext = async (bucket: EnrichedCompetition[]): Promise<EnrichedCompetition | null> => {
 		while (bucket.length > 0 && !signal?.aborted) {
+			// The filter now shows others that go before the closed ones.
+			if (bucket === deferred && priority.some(isWanted)) return null;
+			// While others are still busy the filter can change, and that needs every worker.
+			if (searching === 0 && !bucket.some(isWanted)) return null;
 			const first = takeForFirstPrice();
 			if (first) {
-				await Promise.race([
-					showFirstPrice(first),
-					abortableSleep(MAX_FIRST_PRICE_WAIT_MS, signal)
-				]);
+				searching++;
+				try {
+					await Promise.race([
+						showFirstPrice(first),
+						abortableSleep(MAX_FIRST_PRICE_WAIT_MS, signal)
+					]);
+				} finally {
+					searching--;
+				}
 				continue;
 			}
 			if (firstPricesInFlight > 0 && !firstPricesWork && Date.now() < headStartEnds) {
@@ -1734,9 +1753,10 @@ export async function fetchFlightsForCompetitions(
 				bucket.push(c);
 			}
 			const rank = options?.getRank?.();
-			let idx = findTopOnScreen(bucket, rank, (c) => isReady(c) && isDue(c));
+			const canSearch = (c: EnrichedCompetition) => isWanted(c) && isDue(c);
+			let idx = findTopOnScreen(bucket, rank, (c) => isReady(c) && canSearch(c));
 			if (idx === -1) {
-				idx = findTopOnScreen(bucket, rank, (c) => !options?.detailsPending?.(c) && isDue(c));
+				idx = findTopOnScreen(bucket, rank, (c) => !options?.detailsPending?.(c) && canSearch(c));
 			}
 			if (idx === -1) {
 				await abortableSleep(DETAILS_POLL_MS, signal);
@@ -1749,6 +1769,7 @@ export async function fetchFlightsForCompetitions(
 				else if (bucket === priority && comp.wcif?.staleFrom) rechecks.push(comp);
 				continue;
 			}
+			searching++;
 			return comp;
 		}
 		return null;
@@ -1823,16 +1844,20 @@ export async function fetchFlightsForCompetitions(
 					await show(id);
 				} catch {
 					if (signal?.aborted) return;
+				} finally {
+					searching--;
 				}
 			}
 		});
 		await Promise.all(workers);
 	};
 
-	await runPhase(priority);
-	if (signal?.aborted) return newFlights;
-	await runPhase(deferred);
-	await drawing;
+	do {
+		await runPhase(priority);
+		if (signal?.aborted) return newFlights;
+		await runPhase(deferred);
+		await drawing;
+	} while (!signal?.aborted && [...priority, ...deferred].some(isWanted));
 	if (signal?.aborted || rechecks.length === 0) return newFlights;
 
 	options?.onRecheck?.();

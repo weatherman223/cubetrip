@@ -3639,6 +3639,279 @@ describe('fetchFlightsForCompetitions', () => {
 			expect(urls.filter((u) => u.includes('destination=SFO'))).toHaveLength(2);
 		});
 	});
+
+	describe('with an event filter (isWanted)', () => {
+		const comp = (id: string, registrationStatus: 'open' | 'closed' = 'open') =>
+			makeEnrichedCompetition({
+				id,
+				latitude_degrees: 34,
+				longitude_degrees: -118,
+				wcif: {
+					onTheSpotRegistration: false,
+					competitorLimit: 100,
+					competitorCount: 20,
+					registrationStatus,
+					scheduleStartTime: null,
+					scheduleEndTime: null,
+					venueTimezone: null
+				}
+			});
+		const comps = (prefix: string, count: number) =>
+			Array.from({ length: count }, (_, i) => comp(`${prefix}${i}`));
+
+		/** Every competition takes one lookup of `lookupMs`: too long to have come from the cache. */
+		const lookupMs = 4000;
+		function run(
+			pool: ReturnType<typeof comp>[],
+			isWanted: (id: string) => boolean,
+			options: FlightSearchOptions = {}
+		) {
+			const started: string[] = [];
+			const promise = fetchFlightsForCompetitions(
+				pool,
+				['DEN'],
+				new Map(pool.map((c) => [c.id, 2000])),
+				500,
+				vi.fn(),
+				1,
+				undefined,
+				false,
+				(event) => {
+					if (event.kind === 'start') started.push(event.compId);
+				},
+				undefined,
+				{ ...options, isWanted: (c) => isWanted(c.id) }
+			);
+			return { started, promise };
+		}
+
+		beforeEach(() => {
+			vi.useFakeTimers();
+			(findNearestAirports as ReturnType<typeof vi.fn>).mockReturnValue([
+				{ airport: { iata: 'LAX', latitude: 33.94, longitude: -118.41 }, distanceKm: 50 }
+			]);
+			const flight = makeFlightResult({ origin: 'DEN', destination: 'LAX', price: 199 });
+			global.fetch = vi.fn().mockImplementation(async (url: string) => {
+				if (url.startsWith('/api/flights/cached')) return makeFetchResponse([]);
+				await new Promise((resolve) => setTimeout(resolve, lookupMs));
+				return makeFetchResponse([flight]);
+			});
+		});
+
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		it('searches only wanted competitions and ends without the others', async () => {
+			const { started, promise } = run([comp('Hidden'), comp('Shown')], (id) => id === 'Shown');
+			await vi.advanceTimersByTimeAsync(lookupMs + 500);
+			expect([...(await promise).keys()]).toEqual(['Shown']);
+			expect(started).toEqual(['Shown']);
+		});
+
+		it('ends at once when nothing is wanted', async () => {
+			const { promise } = run(comps('Hidden', 3), () => false);
+			expect((await promise).size).toBe(0);
+			expect(global.fetch).not.toHaveBeenCalled();
+		});
+
+		it('searches competitions that become wanted, with all its workers', async () => {
+			let wanted = 'Shown';
+			const { started, promise } = run([comp('Shown'), ...comps('Later', 4)], (id) =>
+				id.startsWith(wanted)
+			);
+			await vi.advanceTimersByTimeAsync(100);
+			expect(started).toEqual(['Shown']);
+
+			wanted = 'Later';
+			await vi.advanceTimersByTimeAsync(500);
+			expect(started).toEqual(['Shown', 'Later0', 'Later1', 'Later2', 'Later3']);
+
+			await vi.advanceTimersByTimeAsync(lookupMs + 500);
+			expect((await promise).size).toBe(5);
+		});
+
+		it('finishes competitions already being searched when they are no longer wanted', async () => {
+			let isWanted = true;
+			const { started, promise } = run(comps('Comp', 7), () => isWanted);
+			await vi.advanceTimersByTimeAsync(100);
+			isWanted = false;
+			await vi.advanceTimersByTimeAsync(lookupMs + 500);
+			expect((await promise).size).toBe(5);
+			expect(started).toHaveLength(5);
+		});
+
+		it('searches open competitions that become wanted before the remaining closed ones', async () => {
+			let wanted = 'Closed';
+			const closed = Array.from({ length: 7 }, (_, i) => comp(`Closed${i}`, 'closed'));
+			const { started, promise } = run([...closed, comp('Open')], (id) => id.startsWith(wanted));
+			await vi.advanceTimersByTimeAsync(100);
+			expect(started).toHaveLength(5);
+
+			wanted = '';
+			await vi.advanceTimersByTimeAsync(lookupMs * 4);
+			expect((await promise).size).toBe(8);
+			expect(started.slice(5)).toEqual(['Open', 'Closed5', 'Closed6']);
+		});
+
+		it('takes competitions that become wanted in the screen order of the new filter', async () => {
+			let shown = comps('Shown', 6).map((c) => c.id);
+			const pool = [...comps('Shown', 6), ...comps('Later', 7)];
+			const { started, promise } = run(pool, (id) => shown.includes(id), {
+				getRank: () => new Map(shown.map((id, i) => [id, i]))
+			});
+			await vi.advanceTimersByTimeAsync(100);
+			shown = ['Later6', 'Later5', 'Later4', 'Shown5', 'Later3', 'Later2', 'Later1', 'Later0'];
+			await vi.advanceTimersByTimeAsync(lookupMs * 4);
+			await promise;
+			expect(started.slice(5)).toEqual(shown);
+		});
+
+		it('asks for cached flights only for wanted competitions, and for the others in one go later', async () => {
+			let wanted = 'Shown';
+			const { promise } = run([...comps('Later', 6), ...comps('Shown', 2)], (id) =>
+				id.startsWith(wanted)
+			);
+			const batchSizes = () =>
+				vi
+					.mocked(global.fetch)
+					.mock.calls.filter(([url]) => url === '/api/flights/cached')
+					.map(([, init]) => JSON.parse(init!.body as string).trips.length);
+			await vi.advanceTimersByTimeAsync(100);
+			expect(batchSizes()).toEqual([2]);
+
+			wanted = 'Later';
+			await vi.advanceTimersByTimeAsync(lookupMs * 4);
+			await promise;
+			expect(batchSizes()).toEqual([2, 6]);
+		});
+
+		it('waits out a lost connection for competitions that become wanted', async () => {
+			vi.stubGlobal('window', new EventTarget());
+			const answer = vi.mocked(global.fetch).getMockImplementation()!;
+			let isOnline = true;
+			global.fetch = vi.fn((url, init) =>
+				isOnline ? answer(url, init) : Promise.reject(new TypeError('Failed to fetch'))
+			);
+			let wanted = 'Shown';
+			const { promise } = run([comp('Shown'), ...comps('Later', 3)], (id) => id.startsWith(wanted));
+			await vi.advanceTimersByTimeAsync(100);
+			isOnline = false;
+			wanted = 'Later';
+			await vi.advanceTimersByTimeAsync(90_000);
+			isOnline = true;
+			await vi.advanceTimersByTimeAsync(30_000);
+			const found = await promise;
+			vi.unstubAllGlobals();
+			expect([...found.keys()].sort()).toEqual(['Later0', 'Later1', 'Later2', 'Shown']);
+			for (const data of found.values()) {
+				expect(data.primary?.flight.price).toBe(199);
+				expect(data.failedAirports).toBeUndefined();
+			}
+		});
+
+		it('only gets the link for one that becomes wanted once its departure day is over', async () => {
+			vi.mocked(findNearestAirports).mockReturnValue(
+				['LAX', 'SFO'].map((iata) => ({
+					airport: { iata, name: iata, latitude: 34, longitude: -118, city: iata, country: 'US' },
+					distanceKm: 50
+				}))
+			);
+			vi.setSystemTime('2025-08-01T00:00:00Z');
+			const shown = { ...comp('Shown'), start_date: '2025-08-20', end_date: '2025-08-21' };
+			const later = { ...comp('Later'), start_date: '2025-08-01', end_date: '2025-08-02' };
+			let isLaterWanted = false;
+			const { promise } = run([shown, later], (id) => id === 'Shown' || isLaterWanted);
+			await vi.advanceTimersByTimeAsync(100);
+			vi.setSystemTime('2025-08-01T12:00:00Z');
+			isLaterWanted = true;
+			await vi.advanceTimersByTimeAsync(lookupMs * 2);
+			expect((await promise).size).toBe(2);
+			const days = vi
+				.mocked(global.fetch)
+				.mock.calls.map(([url]) => String(url).match(/departDate=([\d-]+)/)?.[1])
+				.filter(Boolean);
+			expect(days).toEqual(['2025-08-19', '2025-08-19', '2025-07-31']);
+		});
+
+		describe('and first prices', () => {
+			/** Shows `ids`, in that order, until told otherwise. */
+			function runOnScreen(
+				pool: ReturnType<typeof comp>[],
+				ids: string[],
+				options: FlightSearchOptions = {}
+			) {
+				const screen = { ids };
+				const first: string[] = [];
+				const result = run(pool, (id) => screen.ids.includes(id), {
+					...options,
+					getRank: () => new Map(screen.ids.map((id, i) => [id, i])),
+					onFirstPrice: (id) => first.push(id)
+				});
+				return { screen, first, ...result };
+			}
+
+			beforeEach(() => {
+				vi.stubGlobal('window', new EventTarget());
+			});
+			afterEach(() => {
+				vi.unstubAllGlobals();
+			});
+
+			it('asks for them only for the cards on screen', async () => {
+				const { screen, first, promise } = runOnScreen(
+					[...comps('Shown', 2), ...comps('Later', 2)],
+					['Shown0', 'Shown1']
+				);
+				await vi.advanceTimersByTimeAsync(lookupMs + 100);
+				expect(first).toEqual(['Shown0', 'Shown1']);
+
+				screen.ids = ['Later1', 'Later0'];
+				await vi.advanceTimersByTimeAsync(lookupMs * 5);
+				await promise;
+				expect(first).toEqual(['Shown0', 'Shown1', 'Later1', 'Later0']);
+			});
+
+			it('leaves cards that appear while it checks expired answers to the next search', async () => {
+				const pool = [...comps('Shown', 7), { ...comp('Later'), start_date: '2025-11-20' }];
+				const ids = pool.map((c) => c.id);
+				const asked: string[] = [];
+				const answer = vi.mocked(global.fetch).getMockImplementation()!;
+				global.fetch = vi.fn(async (url, init) => {
+					asked.push(String(url));
+					const res = await answer(url, init);
+					if (!String(url).includes('stale=1')) return res;
+					return new Response(JSON.stringify({ flights: [], fetchedAt: '', stale: true }));
+				});
+				const { screen, promise } = runOnScreen(pool, ids.slice(0, 7), {
+					onRecheck: () => {
+						screen.ids = ids;
+					}
+				});
+				await vi.advanceTimersByTimeAsync(lookupMs * 20);
+				const found = await promise;
+				expect(found.size).toBe(7);
+				expect(found.get('Shown6')?.primary?.flight.price).toBe(199);
+				expect(asked.filter((url) => url.includes('departDate=2025-11-19'))).toEqual([]);
+			});
+
+			it('keeps all its workers when the filter shows nothing for a moment', async () => {
+				const pool = comps('Comp', 20);
+				const ids = pool.map((c) => c.id);
+				const { screen, started, promise } = runOnScreen(pool, ids);
+				const startedAt = Date.now();
+				const took = promise.then(() => Date.now() - startedAt);
+				await vi.advanceTimersByTimeAsync(lookupMs / 2);
+				screen.ids = [];
+				await vi.advanceTimersByTimeAsync(lookupMs / 4);
+				screen.ids = ids;
+				await vi.advanceTimersByTimeAsync(lookupMs * 40);
+				expect(started).toHaveLength(20);
+				// 20 searches and at least 10 first prices: 6 rounds for five workers, 30 for one.
+				expect(await took).toBeLessThan(lookupMs * 10);
+			});
+		});
+	});
 });
 
 describe('isFlightLate — event-aware & arrival buffer', () => {

@@ -43,6 +43,7 @@
 	import { bookmarks, type BookmarkedComp } from '$lib/stores/bookmarks.svelte';
 	import { haversine, haversineMiles } from '$lib/utils/distance';
 	import { applyLocationFilters } from '$lib/utils/competition-filters';
+	import { trackFlightRuns } from '$lib/utils/flight-runs';
 	import { untrack } from 'svelte';
 	import { SvelteSet, SvelteMap } from 'svelte/reactivity';
 
@@ -411,6 +412,7 @@
 	let searchGeneration = $state(0);
 	let flightGeneration = 0;
 	let flightAbortController: AbortController | null = null;
+	let searchNewlyShown: (() => void) | null = null;
 
 	// Keyed via $derived so non-search changes (e.g. sortBy, unit, allowPartial,
 	// flights.set) produce the same string and don't tear down an active search.
@@ -422,7 +424,8 @@
 		// Scope flight search to comps the user can actually see — country/distance
 		// filters fully exclude comps from the UI, so probing flights for them
 		// (e.g. COS → Bogotá when the user picked North America only) wastes the
-		// queue and pollutes the live search feed.
+		// queue and pollutes the live search feed. The event filter is left out: the
+		// search reads it as it goes (see flightScope), so changing it restarts nothing.
 		const searchPool = locationFilteredCompetitions;
 		if (searchPool.length === 0) return '';
 		const additionalIatas = prefs.additionalHomeAirports.map((a) => a.iata).join(',');
@@ -435,18 +438,22 @@
 		const controller = new AbortController();
 		flightAbortController = controller;
 		const gen = ++flightGeneration;
+		const runs = trackFlightRuns(untrack(() => locationFilteredCompetitions));
+		let latestRun = 0;
+		untrack(() => firstPrices.clear());
 
-		untrack(() => {
+		const search = () => {
 			const prefs = preferences.current;
 			const homeAirport = prefs.homeAirport;
 			if (!homeAirport) return;
-			const searchPool = locationFilteredCompetitions;
 
-			for (const c of searchPool) {
+			const noteSchedule = (c: EnrichedCompetition) =>
 				lastSearchedSchedule.set(c.id, {
 					activeEventsKey: [...(activeEventsByComp.get(c.id) ?? [])].sort().join(','),
 					leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
 				});
+			for (const c of runs.unsearched) {
+				noteSchedule(c);
 				dirtyComps.delete(c.id);
 			}
 
@@ -455,12 +462,19 @@
 				if (sortBy !== 'cost') return;
 				// eslint-disable-next-line svelte/prefer-svelte-reactivity -- built fully, assigned once, never mutated after
 				const order = new Map<string, number>();
-				const sorted = [...searchPool].sort((a, b) => getTravelCost(a) - getTravelCost(b));
+				const sorted = [...locationFilteredCompetitions].sort(
+					(a, b) => getTravelCost(a) - getTravelCost(b)
+				);
 				sorted.forEach((c, i) => order.set(c.id, i));
 				frozenCostOrder = order;
 			};
+			const run = ++latestRun;
+			// eslint-disable-next-line svelte/prefer-svelte-reactivity -- not reactive state
+			const found = new Set<string>();
 			const finishLoading = () => {
-				if (gen !== flightGeneration) return;
+				// While this one checks expired answers again, a newer one can already be running.
+				if (gen !== flightGeneration || run !== latestRun) return;
+				runs.finish(found, flightScope);
 				flightsLoading = false;
 				frozenCostOrder = null;
 				flightDayProgress.clear();
@@ -469,19 +483,21 @@
 
 			freezeCostOrder();
 			flightsLoading = true;
-			firstPrices.clear();
 			flightDayProgress.clear();
 			routeEvents = [];
 			const homeAirports = [homeAirport, ...prefs.additionalHomeAirports.map((a) => a.iata)];
 			fetchFlightsForCompetitions(
-				searchPool,
+				runs.unsearched,
 				homeAirports,
 				distances,
 				prefs.driveableRadius,
 				(updated) => {
 					// Discard stale results if a newer search has started
 					if (gen === flightGeneration) {
-						for (const [k, v] of updated) flights.set(k, v);
+						for (const [k, v] of updated) {
+							found.add(k);
+							flights.set(k, v);
+						}
 					}
 				},
 				prefs.maxDaysBeforeComp,
@@ -505,14 +521,19 @@
 					allowSameDayReturn: prefs.allowSameDayReturn,
 					arrivalBufferMinutes: prefs.arrivalBufferMinutes,
 					departureBufferMinutes: prefs.departureBufferMinutes,
-					getCompOptions: (c) => ({
-						activeEvents: activeEventsByComp.get(c.id),
-						leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
-					}),
+					getCompOptions: (c) => {
+						// The event filter can have changed since the search started
+						noteSchedule(c);
+						return {
+							activeEvents: activeEventsByComp.get(c.id),
+							leaveEarlyLocal: leaveEarlyByComp.get(c.id) ?? null
+						};
+					},
 					// This search starts just before the effect that loads the details, and the
 					// controller stays until expired details have been checked too.
 					detailsPending: (c) =>
 						retryKey !== wcifKey || (c.wcif ? wcifAbortController !== null : wcifRetriesInFlight),
+					isWanted: (c) => flightScope.has(c.id),
 					getRank: () => untrack(() => fareRank),
 					onFirstPrice: (compId, fare) => {
 						if (gen === flightGeneration) firstPrices.set(compId, fare.flight);
@@ -523,9 +544,17 @@
 					}
 				}
 			).then(finishLoading);
-		});
+		};
+		untrack(search);
+		searchNewlyShown = () => {
+			if (!runs.startNext(flightScope, flights)) return;
+			// The new run retries failed lookups itself
+			retryAllAbortController?.abort();
+			search();
+		};
 
 		return () => {
+			searchNewlyShown = null;
 			controller.abort();
 			if (flightAbortController === controller) {
 				flightAbortController = null;
@@ -566,6 +595,9 @@
 			c.event_ids.some((e) => selectedEvents.has(e))
 		);
 	});
+
+	// Flights are searched for what the event filter shows, plus the competition in the drawer.
+	const flightScope = $derived(new Set([...wcifScopedCompetitions.map((c) => c.id), drawerCompId]));
 
 	const wcifKey = $derived(
 		`${searchGeneration}:${wcifScopedCompetitions.map((c) => c.id).join(',')}`
@@ -625,6 +657,13 @@
 			.finally(() => {
 				if (wcifAbortController === controller) wcifAbortController = null;
 			});
+	});
+
+	// Search what the event filter hid during the last search and shows now. Placed after the
+	// effect above, which marks their details as loading, so that the search waits for those.
+	$effect(() => {
+		void flightScope;
+		untrack(() => searchNewlyShown?.());
 	});
 
 	// The cards on screen
@@ -821,13 +860,14 @@
 	// → flights.set), so these derivations react without extra wiring.
 	const wcifLoaded = $derived(wcifScopedCompetitions.filter((c) => c.wcif !== null).length);
 	const wcifTotal = $derived(wcifScopedCompetitions.length);
-	const nonDriveableCount = $derived(
-		locationFilteredCompetitions.filter((c) => {
+	const nonDriveable = $derived(
+		wcifScopedCompetitions.filter((c) => {
 			const dist = distances.get(c.id);
 			return dist === undefined || dist > preferences.current.driveableRadius;
-		}).length
+		})
 	);
-	const flightsResolved = $derived(flights.size);
+	const nonDriveableCount = $derived(nonDriveable.length);
+	const flightsResolved = $derived(nonDriveable.filter((c) => flights.has(c.id)).length);
 	const flightModeSubtitle = $derived.by(() => {
 		const p = preferences.current;
 		if (p.maxDaysBeforeComp === 1) {

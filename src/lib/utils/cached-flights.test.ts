@@ -122,6 +122,23 @@ describe('loadCachedFlights', () => {
 		expect(requestedIds()).toEqual([['C0', 'C2', 'C3']]);
 	});
 
+	it('keeps competitions that a filter hides in line, and asks for them once it shows them', async () => {
+		const comps = makeComps(100);
+		let hidden = (n: number) => n >= 10;
+		const isWanted = (c: { id: string }) => !hidden(Number(c.id.slice(1)));
+		const cached = loadCachedFlights(comps, search, { describeTrip, isWanted });
+		for (const comp of comps.slice(0, 10)) await cached.ready(comp);
+		expect(requestedIds().map((ids) => ids.length)).toEqual([10]);
+
+		hidden = (n) => n < 10;
+		for (const comp of comps.slice(10)) {
+			await cached.ready(comp);
+			expect(cached.get(routeOf(comp.id))?.body).toBe(comp.id);
+		}
+		expect(requestedIds().map((ids) => ids.length)).toEqual([10, 40, 40, 10]);
+		expect(requestedIds().flat()).toEqual(comps.map((c) => c.id));
+	});
+
 	it.each([
 		['an error response', async () => new Response('{}', { status: 500 })],
 		['something that is not JSON', async () => new Response('<html>')],

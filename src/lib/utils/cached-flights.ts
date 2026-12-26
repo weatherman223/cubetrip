@@ -108,12 +108,14 @@ export function loadCachedFlights<Comp extends { id: string }, Body = unknown>(
 		describeTrip: (comp: Comp) => CachedFlightsTrip;
 		/** Leave out competitions that won't be searched. Checked when each batch is requested. */
 		isSkipped?: (comp: Comp) => boolean;
+		/** Leave these in line for later. Checked when each batch is requested. */
+		isWanted?: (comp: Comp) => boolean;
 		/** Screen position by competition id, read for each batch. Without it, list order is used. */
 		getRank?: () => ReadonlyMap<string, number>;
 		signal?: AbortSignal;
 	}
 ): CachedFlights<Comp, Body> {
-	const { describeTrip, isSkipped, getRank, signal } = options;
+	const { describeTrip, isSkipped, isWanted, getRank, signal } = options;
 	const origins = search.origins.slice(0, CACHED_FLIGHTS_LIMITS.origins);
 	const days = search.lastDay - search.firstDay + 1;
 	const batchSize = Math.min(
@@ -187,7 +189,7 @@ export function loadCachedFlights<Comp extends { id: string }, Body = unknown>(
 	};
 
 	const listUnrequested = (): Comp[] => {
-		const list = [...unrequested.values()];
+		const list = [...unrequested.values()].filter((c) => isWanted?.(c) ?? true);
 		const rank = getRank?.();
 		if (!rank) return list;
 		const position = (c: Comp) => rank.get(c.id) ?? Number.MAX_SAFE_INTEGER;

@@ -15,13 +15,8 @@ vi.mock('$lib/server/flights', () => ({
 	flightProvider: { searchFlights: vi.fn() }
 }));
 
-const { getCache } = vi.hoisted(() => ({ getCache: vi.fn() }));
 vi.mock('$lib/server/cache', () => ({
-	getCache,
-	getCacheEntry: (key: string) => {
-		const value = getCache(key);
-		return value ? { value, expiresAt: Infinity } : null;
-	},
+	getCache: vi.fn(() => null),
 	setCache: vi.fn(),
 	deleteCache: vi.fn(),
 	TTL: {
@@ -54,7 +49,7 @@ vi.mock('$lib/server/flights/request-queue', () => {
 
 import { GET } from './+server';
 import { flightProvider } from '$lib/server/flights';
-import { setCache, deleteCache, TTL } from '$lib/server/cache';
+import { getCache, setCache, deleteCache, TTL } from '$lib/server/cache';
 import { withCoalesce } from '$lib/server/cache/coalesce';
 import { encodeFlightSearch, buildFlightsUrl } from '$lib/server/flights/protobuf-encoder';
 import { QueueFullError } from '$lib/server/flights/request-queue';
@@ -548,6 +543,14 @@ describe('GET /api/flights', () => {
 		}
 		const keys = vi.mocked(withCoalesce).mock.calls.map(([key]) => key);
 		expect(new Set(keys).size).toBe(variants.length);
+	});
+
+	it('never scrapes with cached=only', async () => {
+		const response = await GET(event({ ...validParams, cached: 'only' }));
+		expect(response.status).toBe(504);
+		expect((await response.json()).code).toBe('NOT_CACHED');
+		expect(flightProvider.searchFlights).not.toHaveBeenCalled();
+		expect(setCache).not.toHaveBeenCalled();
 	});
 
 	it('returns 400 for invalid outboundSegments cases', async () => {

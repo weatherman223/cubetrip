@@ -26,8 +26,20 @@
 	let clearConfirmPending = $state(false);
 	let clearConfirmTimer: ReturnType<typeof setTimeout> | undefined;
 
+	// Draw a very long list in steps: the next one before the end of the last is reached.
+	const STEP = 100;
+	let shownCount = $state(STEP);
+
+	function handleScroll(e: Event & { currentTarget: HTMLElement }) {
+		const { scrollHeight, scrollTop, clientHeight } = e.currentTarget;
+		if (scrollHeight - scrollTop < 3 * clientHeight && shownCount < items.length) {
+			shownCount += STEP;
+		}
+	}
+
 	$effect(() => {
 		if (open) {
+			shownCount = STEP;
 			clearConfirmPending = false;
 			clearTimeout(clearConfirmTimer);
 			if (panelEl && !lastTrigger && document.activeElement instanceof HTMLElement) {
@@ -162,7 +174,7 @@
 			</div>
 
 			<!-- Body -->
-			<div class="flex-1 overflow-y-auto px-6 py-5">
+			<div class="flex-1 overflow-y-auto px-6 py-5" onscroll={handleScroll}>
 				{#if items.length === 0}
 					<div
 						class="rounded-xl border border-dashed border-airline-slate/40 bg-airline-midnight/40 px-6 py-10 text-center"
@@ -177,7 +189,7 @@
 					</div>
 				{:else}
 					<div class="space-y-3">
-						{#each items as item (item.id)}
+						{#each items.slice(0, shownCount) as item (item.id)}
 							<article
 								class="rounded-xl border border-airline-slate/40 bg-airline-midnight/80 p-4 transition-colors hover:border-airline-slate/70"
 							>

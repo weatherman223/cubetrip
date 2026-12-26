@@ -3507,6 +3507,155 @@ describe('fetchReturnFlights', () => {
 	});
 });
 
+describe('lost connection', () => {
+	const MINUTE = 60_000;
+	const flight = makeFlightResult({ origin: 'DEN', destination: 'LAX', price: 199 });
+	const comp = makeEnrichedCompetition({ latitude_degrees: 34, longitude_degrees: -118 });
+	const lost = () => Promise.reject(new TypeError('Failed to fetch'));
+	const answered = () => Promise.resolve(makeFetchResponse([flight], 'https://google/flights'));
+	/** Requests for flights, without the checks whether the server answers. */
+	let flightRequests: string[];
+
+	beforeEach(() => {
+		vi.restoreAllMocks();
+		vi.useFakeTimers();
+		vi.stubGlobal('window', new EventTarget());
+		flightRequests = [];
+		(findNearestAirports as ReturnType<typeof vi.fn>).mockReturnValue([
+			{ airport: { iata: 'LAX', name: 'LAX', city: 'LA', country: 'US' }, distanceKm: 50 }
+		]);
+	});
+
+	afterEach(async () => {
+		await vi.advanceTimersByTimeAsync(5000);
+		vi.useRealTimers();
+		vi.unstubAllGlobals();
+	});
+
+	function mockFlights(flights: () => Promise<Response>, health = answered) {
+		global.fetch = vi.fn((url) => {
+			if (url === '/api/health') return health();
+			flightRequests.push(String(url));
+			return flights();
+		});
+	}
+
+	function search(count: number, signal?: AbortSignal) {
+		const comps = Array.from({ length: count }, (_, i) => ({ ...comp, id: `Comp${i}` }));
+		const events: string[] = [];
+		const result = fetchFlightsForCompetitions(
+			comps,
+			['DEN'],
+			new Map(comps.map((c) => [c.id, 2000])),
+			500,
+			vi.fn(),
+			1,
+			undefined,
+			false,
+			(e) => events.push(e.kind),
+			signal
+		);
+		return { result, events };
+	}
+
+	it('a search waits out a one-minute drop and still prices every competition', async () => {
+		let online = false;
+		const request = () => (online ? answered() : lost());
+		mockFlights(request, request);
+		const { result, events } = search(8);
+		await vi.advanceTimersByTimeAsync(MINUTE);
+		expect(events).toEqual(Array(5).fill('start'));
+		expect(flightRequests).toHaveLength(5);
+
+		online = true;
+		await vi.advanceTimersByTimeAsync(5000);
+		const flights = await result;
+		expect(flights.size).toBe(8);
+		for (const f of flights.values()) {
+			expect(f.primary?.flight.price).toBe(199);
+			expect(f.failedAirports).toBeUndefined();
+		}
+		expect(events).not.toContain('error');
+	});
+
+	it('a search repeats a request whose answer was cut off halfway', async () => {
+		const cutOff = () =>
+			Promise.resolve({ ok: true, status: 200, json: lost } as unknown as Response);
+		mockFlights(vi.fn(answered).mockImplementationOnce(cutOff));
+		const { result } = search(1);
+		await vi.advanceTimersByTimeAsync(0);
+		expect((await result).get('Comp0')?.primary?.flight.price).toBe(199);
+		expect(flightRequests).toHaveLength(2);
+		expect(flightRequests[1]).toBe(flightRequests[0]);
+	});
+
+	it('a search cancels at once while waiting, without reporting failed routes', async () => {
+		mockFlights(lost, lost);
+		const controller = new AbortController();
+		const { result, events } = search(8, controller.signal);
+		await vi.advanceTimersByTimeAsync(4500);
+		controller.abort();
+		expect((await result).size).toBe(0);
+		expect(events).toEqual(Array(5).fill('start'));
+		const sent = vi.mocked(global.fetch).mock.calls.length;
+		await vi.advanceTimersByTimeAsync(MINUTE);
+		expect(global.fetch).toHaveBeenCalledTimes(sent);
+	});
+
+	it.each([502, 503])(
+		'a search still reports HTTP %i at once, without a repeat',
+		async (status) => {
+			mockFlights(() =>
+				Promise.resolve({ ok: false, status, json: async () => ({}) } as unknown as Response)
+			);
+			const { result, events } = search(1);
+			await vi.advanceTimersByTimeAsync(0);
+			expect((await result).get('Comp0')?.failedAirports).toHaveLength(1);
+			expect(events).toEqual(['start', 'error']);
+			expect(global.fetch).toHaveBeenCalledTimes(1);
+		}
+	);
+
+	it('a drop does not use up a 429 retry', async () => {
+		const busy = () =>
+			Promise.resolve({
+				ok: false,
+				status: 429,
+				headers: new Headers({ 'Retry-After': '1' }),
+				json: async () => ({})
+			} as unknown as Response);
+		mockFlights(
+			vi
+				.fn(answered)
+				.mockImplementationOnce(busy)
+				.mockImplementationOnce(lost)
+				.mockImplementationOnce(busy)
+		);
+		const { result } = search(1);
+		await vi.advanceTimersByTimeAsync(2000);
+		expect((await result).get('Comp0')?.primary?.flight.price).toBe(199);
+	});
+
+	it('a card refresh, a retry and return flights fail at once and send nothing twice', async () => {
+		mockFlights(lost);
+		const existing: CompFlightData = {
+			primary: null,
+			cheaperAlt: null,
+			cheaperFromAlt: null,
+			fallbackUrl: null,
+			failedAirports: [{ origin: 'DEN', destination: 'LAX', fallbackUrl: null, daysBefore: [1] }]
+		};
+		const refreshed = await searchFlightsForComp(comp, ['DEN'], 1, true);
+		const retried = await retryFailedAirportsForComp(comp, existing, ['DEN']);
+		const returns = await fetchReturnFlights('LAX', 'DEN', '2025-08-17');
+
+		expect(refreshed.failedAirports).toHaveLength(1);
+		expect(retried.failedAirports).toHaveLength(1);
+		expect(returns.error).toBe('Return flight times are temporarily unavailable.');
+		expect(global.fetch).toHaveBeenCalledTimes(3);
+	});
+});
+
 describe('filterCatchableReturnFlights', () => {
 	it('keeps flights departing at or after cutoffLocal + departureBufferMinutes and drops empty departureTime', () => {
 		const flights = [

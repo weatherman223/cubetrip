@@ -2,6 +2,7 @@ import type { EnrichedCompetition } from '$lib/server/wca/types';
 import type { FlightResult, FlightSearchResult, FlightSegmentRef } from '$lib/server/flights/types';
 import type { AirportFlight, CompFlightData, FailedAirportProbe } from '$lib/types';
 import { findNearestAirports } from './airport-lookup';
+import { untilAnswered } from './connection.svelte';
 import { addMinutesToLocal, computeEffectiveWindow, getMissedEvents } from './enrich-wcif';
 import { serializeSegmentsParam } from './flight-segments';
 
@@ -122,6 +123,8 @@ export interface FlightSearchOptions {
 	 * wait their turn instead of being searched without a schedule or status.
 	 */
 	detailsPending?: () => boolean;
+	/** Wait for a lost connection to come back instead of failing. */
+	patient?: boolean;
 }
 
 /**
@@ -251,7 +254,11 @@ function buildFlightsApiUrl(params: {
 	return `/api/flights?${parts.join('&')}`;
 }
 
-async function fetchFlightsApi(url: string, signal?: AbortSignal): Promise<FlightApiFetchOutcome> {
+async function fetchFlightsApi(
+	url: string,
+	signal?: AbortSignal,
+	patient?: boolean
+): Promise<FlightApiFetchOutcome> {
 	if (signal?.aborted) {
 		return { ok: false, aborted: true, fallbackUrl: null };
 	}
@@ -260,9 +267,14 @@ async function fetchFlightsApi(url: string, signal?: AbortSignal): Promise<Fligh
 			return { ok: false, aborted: true, fallbackUrl: null };
 		}
 		try {
-			// Low priority: browsers allow ~6 connections per host, and slow flight
-			// lookups would otherwise hold up the quick WCIF requests behind them.
-			const res = await fetch(url, { signal, priority: 'low' });
+			const request = async () => {
+				// Low priority: browsers allow ~6 connections per host, and slow flight
+				// lookups would otherwise hold up the quick WCIF requests behind them.
+				const res = await fetch(url, { signal, priority: 'low' });
+				// Read here so that a connection lost halfway through is retried too.
+				return { res, data: res.ok ? ((await res.json()) as FlightApiResponse) : null };
+			};
+			const { res, data } = await (patient ? untilAnswered(request, signal) : request());
 			if (res.status === 429 && attempt < MAX_429_RETRIES) {
 				const delayMs = parseRetryAfterMs(res.headers);
 				const slept = await abortableSleep(delayMs, signal);
@@ -271,7 +283,7 @@ async function fetchFlightsApi(url: string, signal?: AbortSignal): Promise<Fligh
 				}
 				continue;
 			}
-			if (!res.ok) {
+			if (!data) {
 				// 503 SCRAPE_UNAVAILABLE bodies still carry the Google Flights deep
 				// link (apiError extra) — keep it so the fallback link can render.
 				let body: { fallbackUrl?: string; roundTripFallbackUrl?: string } | null = null;
@@ -290,7 +302,6 @@ async function fetchFlightsApi(url: string, signal?: AbortSignal): Promise<Fligh
 					roundTripFallbackUrl: body?.roundTripFallbackUrl ?? null
 				};
 			}
-			const data: FlightApiResponse = await res.json();
 			if (signal?.aborted) {
 				return { ok: false, aborted: true, fallbackUrl: null };
 			}
@@ -338,6 +349,7 @@ export async function fetchFlightForAirport(
 		maxStops?: number | null;
 		activeEvents?: string[];
 		arrivalBufferMinutes?: number;
+		patient?: boolean;
 	}
 ): Promise<FetchFlightResult> {
 	if (signal?.aborted) {
@@ -358,7 +370,7 @@ export async function fetchFlightForAirport(
 		maxStops: options?.maxStops
 	});
 
-	const outcome = await fetchFlightsApi(url, signal);
+	const outcome = await fetchFlightsApi(url, signal, options?.patient);
 	if (!outcome.ok) {
 		if (!outcome.aborted) {
 			emit({ kind: 'error', origin: homeAirport, destination: destIata, daysBefore });
@@ -449,6 +461,7 @@ async function searchSingleDay(
 		maxStops?: number | null;
 		activeEvents?: string[];
 		arrivalBufferMinutes?: number;
+		patient?: boolean;
 	}
 ): Promise<{
 	dayResult: DayResult | null;
@@ -620,7 +633,8 @@ export async function searchFlightsForComp(
 		currency,
 		maxStops: options?.maxStops,
 		activeEvents,
-		arrivalBufferMinutes: options?.arrivalBufferMinutes
+		arrivalBufferMinutes: options?.arrivalBufferMinutes,
+		patient: options?.patient
 	};
 
 	// Per-origin config. Each origin gets its own allNearby (excluding itself so
@@ -1398,7 +1412,7 @@ export async function fetchFlightsForCompetitions(
 						onDayProgress ? (done, total) => onDayProgress(id, done, total) : undefined,
 						onRouteEvent,
 						signal,
-						options
+						{ ...options, patient: true }
 					);
 					if (signal?.aborted) return;
 					newFlights.set(id, result);

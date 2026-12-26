@@ -347,6 +347,70 @@ describe('retryUnknownComps', () => {
 		expect(fetch).toHaveBeenCalledTimes(5);
 	});
 
+	describe('lost connection', () => {
+		const lost = () => Promise.reject(new TypeError('Failed to fetch'));
+		const makeComps = (n: number) =>
+			Array.from({ length: n }, (_, i) => makeEnrichedCompetition({ id: `Drop${i}`, wcif: null }));
+
+		beforeEach(() => vi.stubGlobal('window', new EventTarget()));
+
+		afterEach(async () => {
+			// The outage is shared by all requests: let it end before the next test.
+			vi.mocked(fetch).mockImplementation(() => mockFetchOk(makeWCIF()));
+			await vi.advanceTimersByTimeAsync(5000);
+			await retryUnknownComps(makeComps(1), vi.fn());
+		});
+
+		it('waits out a one-minute drop and loads every competition', async () => {
+			const comps = makeComps(20);
+			const wcifData = makeWCIF();
+			const rateLimited = vi.fn();
+			let online = true;
+			let served = 0;
+			vi.mocked(fetch).mockImplementation(() => {
+				if (++served === 9) online = false;
+				return online ? mockFetchOk(wcifData) : lost();
+			});
+
+			const promise = retryUnknownComps(comps, vi.fn(), { onRateLimitChange: rateLimited });
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(comps.filter((c) => c.wcif)).toHaveLength(8);
+
+			online = true;
+			await vi.advanceTimersByTimeAsync(5000);
+			await promise;
+			expect(comps.filter((c) => c.wcif === null)).toHaveLength(0);
+			// A rate-limit pause lets flights start early; a lost connection must not.
+			expect(rateLimited).not.toHaveBeenCalledWith(true);
+		});
+
+		it('gives up on a server that stays silent for 5 minutes', async () => {
+			const done = vi.fn();
+			vi.mocked(fetch).mockImplementation(lost);
+			void retryUnknownComps(makeComps(1), vi.fn()).then(done);
+
+			await vi.advanceTimersByTimeAsync(4 * 60_000);
+			expect(done).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(2 * 60_000);
+			expect(done).toHaveBeenCalled();
+		});
+
+		it('cancels at once while waiting', async () => {
+			const controller = new AbortController();
+			const done = vi.fn();
+			vi.mocked(fetch).mockImplementation(lost);
+			void retryUnknownComps(makeComps(20), vi.fn(), { signal: controller.signal }).then(done);
+			await vi.advanceTimersByTimeAsync(500);
+
+			controller.abort();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(done).toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(60_000);
+			// The 6 that were running and one check whether the server answers.
+			expect(fetch).toHaveBeenCalledTimes(7);
+		});
+	});
+
 	it('halts cleanly when AbortSignal is aborted', async () => {
 		const comps = [
 			makeEnrichedCompetition({ id: 'AbortComp1', wcif: null }),

@@ -3,6 +3,7 @@
 	import type { FlightResult } from '$lib/server/flights/types';
 	import type { CompFlightData, FailedAirportProbe } from '$lib/types';
 	import { retryUnknownComps } from '$lib/utils/wcif-retry';
+	import { connection } from '$lib/utils/connection.svelte';
 	import {
 		fetchFlightsForCompetitions,
 		searchFlightsForComp,
@@ -133,6 +134,7 @@
 	// Capped at FEED_BUFFER so we don't grow unbounded across a weekend's worth
 	// of probes. Newest pushed at the end; the feed displays the tail.
 	const FEED_BUFFER = 60;
+	const CONNECTION_LOST_MESSAGE = 'Paused: connection lost. Continues by itself once it’s back…';
 	let routeEvents = $state<Array<{ id: number; event: RouteEvent }>>([]);
 	let routeEventCounter = 0;
 	let frozenCostOrder = $state<Map<string, number> | null>(null);
@@ -1574,7 +1576,11 @@
 					label="WCIF RECORDS"
 					current={wcifLoaded}
 					total={wcifTotal}
-					subtitle={wcifRateLimited ? 'Paused briefly for WCA API rate limit…' : undefined}
+					subtitle={connection.lost
+						? CONNECTION_LOST_MESSAGE
+						: wcifRateLimited
+							? 'Paused briefly for WCA API rate limit…'
+							: undefined}
 				/>
 			{/if}
 			{#if flightsLoading && nonDriveableCount > 0}
@@ -1582,7 +1588,7 @@
 					label="FLIGHT FARES"
 					current={Math.min(flightsResolved, nonDriveableCount)}
 					total={nonDriveableCount}
-					subtitle={flightModeSubtitle}
+					subtitle={connection.lost ? CONNECTION_LOST_MESSAGE : flightModeSubtitle}
 				/>
 				<FlightSearchFeed events={routeEvents} currency={preferences.current.currency} />
 				<p class="sr-only" role="status">{fareAnnouncement}</p>

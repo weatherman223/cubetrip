@@ -15,8 +15,13 @@ vi.mock('$lib/server/flights', () => ({
 	flightProvider: { searchFlights: vi.fn() }
 }));
 
+const { getCache } = vi.hoisted(() => ({ getCache: vi.fn() }));
 vi.mock('$lib/server/cache', () => ({
-	getCache: vi.fn(() => null),
+	getCache,
+	getCacheEntry: (key: string) => {
+		const value = getCache(key);
+		return value ? { value, expiresAt: Infinity } : null;
+	},
 	setCache: vi.fn(),
 	deleteCache: vi.fn(),
 	TTL: {
@@ -49,7 +54,7 @@ vi.mock('$lib/server/flights/request-queue', () => {
 
 import { GET } from './+server';
 import { flightProvider } from '$lib/server/flights';
-import { getCache, setCache, deleteCache, TTL } from '$lib/server/cache';
+import { setCache, deleteCache, TTL } from '$lib/server/cache';
 import { withCoalesce } from '$lib/server/cache/coalesce';
 import { encodeFlightSearch, buildFlightsUrl } from '$lib/server/flights/protobuf-encoder';
 import { QueueFullError } from '$lib/server/flights/request-queue';

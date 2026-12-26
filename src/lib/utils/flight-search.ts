@@ -1,6 +1,12 @@
 import type { EnrichedCompetition } from '$lib/server/wca/types';
 import type { FlightResult, FlightSearchResult, FlightSegmentRef } from '$lib/server/flights/types';
 import type { AirportFlight, CompFlightData, FailedAirportProbe } from '$lib/types';
+import {
+	flightRouteKey,
+	loadCachedFlights,
+	noteRouteRefreshed,
+	type CachedFlights
+} from './cached-flights';
 import { findNearestAirports } from './airport-lookup';
 import { untilAnswered } from './connection.svelte';
 import {
@@ -120,7 +126,23 @@ export function computeTargetReturnDate(
 	return shiftDate(comp.end_date, 1);
 }
 
+function getScheduleOptions(comp: EnrichedCompetition, options?: FlightSearchOptions) {
+	const perComp = options?.getCompOptions?.(comp);
+	const activeEvents = perComp?.activeEvents ?? options?.activeEvents;
+	const leaveEarlyLocal =
+		perComp?.leaveEarlyLocal !== undefined ? perComp.leaveEarlyLocal : options?.leaveEarlyLocal;
+	const returnDate = computeTargetReturnDate(comp, {
+		activeEvents,
+		leaveEarlyLocal,
+		allowSameDayReturn: options?.allowSameDayReturn,
+		departureBufferMinutes: options?.departureBufferMinutes
+	});
+	return { activeEvents, returnDate };
+}
+
 export interface FlightSearchOptions {
+	/** Set by fetchFlightsForCompetitions: answers already in the server's cache. */
+	cachedFlights?: CachedFlights<EnrichedCompetition, FlightApiResponse>;
 	currency?: string;
 	maxStops?: number | null;
 	activeEvents?: string[];
@@ -168,7 +190,8 @@ export type FetchFlightResult =
 /**
  * Per-route progress events for the live search feed. Emitted in order:
  * one `start` immediately before each network call, followed by exactly one
- * terminal event (`hit` | `empty` | `error`) once it resolves.
+ * terminal event (`hit` | `empty` | `error`) once it resolves. Routes answered
+ * from `cachedFlights` make no call and emit nothing.
  */
 export interface RouteEvent {
 	kind: 'start' | 'hit' | 'empty' | 'error';
@@ -343,6 +366,13 @@ async function fetchFlightsApi(
 	return { ok: false, aborted: false, fallbackUrl: null };
 }
 
+/** Read a cached answer the way fetchFlightsApi reads the same response. */
+function toOutcome(cached: { status: number; body: FlightApiResponse }): FlightApiFetchOutcome {
+	return cached.status === 200
+		? { ok: true, data: cached.body }
+		: { ok: false, aborted: false, fallbackUrl: cached.body.fallbackUrl ?? null };
+}
+
 /**
  * Pick the cheapest itinerary that arrives before the competition starts.
  * Falls back to `flights[0]` (cheapest overall) when no competition context
@@ -372,6 +402,7 @@ export async function fetchFlightForAirport(
 	comp?: Pick<EnrichedCompetition, 'start_date' | 'wcif'>,
 	signal?: AbortSignal,
 	options?: {
+		cachedFlights?: FlightSearchOptions['cachedFlights'];
 		currency?: string;
 		maxStops?: number | null;
 		activeEvents?: string[];
@@ -382,8 +413,10 @@ export async function fetchFlightForAirport(
 	if (signal?.aborted) {
 		return { kind: 'error', fallbackUrl: null };
 	}
+	const route = flightRouteKey(homeAirport, destIata, departDate, returnDate);
+	const cached = skipCache ? undefined : options?.cachedFlights?.get(route);
 	const emit = (e: Omit<RouteEvent, 'compId' | 'compName'>) => {
-		if (!onRouteEvent || !ctx) return;
+		if (!onRouteEvent || !ctx || cached) return;
 		onRouteEvent({ ...e, compId: ctx.compId, compName: ctx.compName });
 	};
 	emit({ kind: 'start', origin: homeAirport, destination: destIata, daysBefore });
@@ -397,7 +430,8 @@ export async function fetchFlightForAirport(
 		maxStops: options?.maxStops
 	});
 
-	const outcome = await fetchFlightsApi(url, signal, options?.patient);
+	const outcome = cached ? toOutcome(cached) : await fetchFlightsApi(url, signal, options?.patient);
+	if (skipCache) noteRouteRefreshed(route);
 	if (!outcome.ok) {
 		if (!outcome.aborted) {
 			const { noAnswer } = outcome;
@@ -468,6 +502,21 @@ const HEAD_START_POLL_MS = 50;
 const MAX_FIRST_PRICE_WAIT_MS = 30_000;
 /** A full search this fast didn't need Google, so a first price would only hold it up. */
 const CACHED_SEARCH_MS = 3000;
+const MAX_COMPS_PER_DRAW = 24;
+
+/** Days before the competition to search, given the user's "days before" setting. */
+function getSearchDays(maxDaysBeforeComp: number, allowSameDayArrival?: boolean) {
+	const userMax = Math.max(
+		MIN_DAYS_BEFORE,
+		Math.min(MAX_DAYS_BEFORE, Math.floor(maxDaysBeforeComp))
+	);
+	return {
+		userMax,
+		startDay: allowSameDayArrival ? 0 : MIN_DAYS_BEFORE,
+		// One day means "the day before, or earlier only if that lands too late".
+		maxDay: userMax === MIN_DAYS_BEFORE ? MAX_DAYS_BEFORE : userMax
+	};
+}
 
 interface DayResult {
 	daysBefore: number;
@@ -502,6 +551,7 @@ async function searchSingleDay(
 	comp?: Pick<EnrichedCompetition, 'start_date' | 'wcif'>,
 	signal?: AbortSignal,
 	options?: {
+		cachedFlights?: FlightSearchOptions['cachedFlights'];
 		currency?: string;
 		maxStops?: number | null;
 		activeEvents?: string[];
@@ -642,17 +692,10 @@ export async function searchFlightsForComp(
 		compId: comp.id,
 		compName: comp.short_display_name || comp.short_name || comp.name
 	};
-	const perComp = options?.getCompOptions?.(comp);
-	const activeEvents = perComp?.activeEvents ?? options?.activeEvents;
-	const leaveEarlyLocal =
-		perComp?.leaveEarlyLocal !== undefined ? perComp.leaveEarlyLocal : options?.leaveEarlyLocal;
+	// Wait first: the comp's details can change meanwhile, and with them the return date.
+	if (!skipCache) await options?.cachedFlights?.ready(comp);
+	const { activeEvents, returnDate } = getScheduleOptions(comp, options);
 	const currency = options?.currency?.toUpperCase() || 'USD';
-	const returnDate = computeTargetReturnDate(comp, {
-		activeEvents,
-		leaveEarlyLocal,
-		allowSameDayReturn: options?.allowSameDayReturn,
-		departureBufferMinutes: options?.departureBufferMinutes
-	});
 
 	if (homeAirports.length === 0 || signal?.aborted) {
 		return {
@@ -666,15 +709,16 @@ export async function searchFlightsForComp(
 		};
 	}
 
-	const userMax = Math.max(
-		MIN_DAYS_BEFORE,
-		Math.min(MAX_DAYS_BEFORE, Math.floor(maxDaysBeforeComp))
+	const { userMax, startDay, maxDay } = getSearchDays(
+		maxDaysBeforeComp,
+		options?.allowSameDayArrival
 	);
 	const lateOptions = {
 		activeEvents,
 		arrivalBufferMinutes: options?.arrivalBufferMinutes
 	};
 	const daySearchOptions = {
+		cachedFlights: options?.cachedFlights,
 		currency,
 		maxStops: options?.maxStops,
 		activeEvents,
@@ -740,8 +784,6 @@ export async function searchFlightsForComp(
 	// 5 airports in parallel. Parallelising origins or days on top of that would
 	// burst `origins * days * 5` concurrent requests per comp into the queue and
 	// cascade 429s at weekend scale (the same hang bug we fixed for days alone).
-	const startDay = options?.allowSameDayArrival ? 0 : MIN_DAYS_BEFORE;
-	const maxDay = userMax === MIN_DAYS_BEFORE ? MAX_DAYS_BEFORE : userMax;
 	const totalProgressDays = userMax - startDay + 1;
 	// onDayProgress is only meaningful in mode B: mode A early-exits as soon as the
 	// first in-time day is found, so its progress ceiling isn't known up front.
@@ -1502,6 +1544,71 @@ export async function fetchFlightsForCompetitions(
 	const deferred: EnrichedCompetition[] = [];
 
 	const newFlights = new Map<string, CompFlightData>();
+	const { startDay: firstDay, maxDay: lastDay } = getSearchDays(
+		maxDaysBeforeComp,
+		options?.allowSameDayArrival
+	);
+	const { maxStops } = options ?? {};
+	const cachedFlights = loadCachedFlights<EnrichedCompetition, FlightApiResponse>(
+		homeAirports.length > 0 ? nonDriveable : [],
+		{
+			origins: homeAirports,
+			firstDay,
+			lastDay,
+			currency: options?.currency?.toUpperCase() || 'USD',
+			maxStops: maxStops === 0 || maxStops === 1 || maxStops === 2 ? maxStops : undefined
+		},
+		{
+			// All search options, so that a screen order given to the search applies here too.
+			...options,
+			describeTrip: (comp) => ({
+				startDate: comp.start_date,
+				returnDate: getScheduleOptions(comp, options).returnDate,
+				airports: findNearestAirports(
+					comp.latitude_degrees,
+					comp.longitude_degrees,
+					MAX_AIRPORT_COUNT
+				).map((a) => a.airport.iata)
+			}),
+			isSkipped: (comp) => skipClosed && isClosed(comp),
+			signal
+		}
+	);
+
+	options = { ...options, cachedFlights };
+
+	// Only competitions that needed a lookup take long enough to report progress on.
+	const lookedUp = new Set<string>();
+	const reportRoute = onRouteEvent;
+	const reportDay = onDayProgress;
+	onRouteEvent = (event) => {
+		lookedUp.add(event.compId);
+		reportRoute?.(event);
+	};
+	onDayProgress = (compId, daysCompleted, totalDays) => {
+		if (lookedUp.has(compId)) reportDay?.(compId, daysCompleted, totalDays);
+	};
+
+	// The others are answered from the cache, in bursts. Drawing each one is slow and
+	// drawing all of them at once freezes the page, so show a few, let the browser catch
+	// up, then carry on. Hidden tabs have nothing to draw and slow timers down to one a
+	// second or less, so there the search doesn't wait.
+	let undrawn = 0;
+	let drawing: Promise<void> | undefined;
+	const show = (compId: string): Promise<void> | undefined => {
+		if (lookedUp.has(compId)) {
+			onUpdate(new Map(newFlights));
+			return undefined;
+		}
+		undrawn++;
+		drawing ??= new Promise<void>((resolve) => setTimeout(resolve)).then(() => {
+			undrawn = 0;
+			drawing = undefined;
+			if (!signal?.aborted) onUpdate(new Map(newFlights));
+		});
+		const isHidden = typeof document !== 'undefined' && document.hidden;
+		return undrawn >= MAX_COMPS_PER_DRAW && !isHidden ? drawing : undefined;
+	};
 
 	// Lookups fail within milliseconds while offline, so even a short drop would cost
 	// the top cards their fares. Competitions it hits go back in line once, for later.
@@ -1519,7 +1626,7 @@ export async function fetchFlightsForCompetitions(
 	let firstPriceMisses = 0;
 	let firstPricesWork = false;
 	const headStartEnds = Date.now() + FIRST_PRICE_HEAD_START_MS;
-	/** Known after a full search. False if it ended at once: from the cache, or offline. */
+	/** Known after a search that needed lookups. False if it ended at once, e.g. offline. */
 	let lookupsTakeTime: boolean | undefined;
 
 	/** The competition to look up a first price for, or null if a full search should go first. */
@@ -1543,8 +1650,28 @@ export async function fetchFlightsForCompetitions(
 		return comp;
 	};
 
+	/** Whether the full search needs no lookup at all: tries it, and stops at the first one. */
+	const isCached = async (comp: EnrichedCompetition): Promise<boolean> => {
+		const attempt = new AbortController();
+		await searchFlightsForComp(
+			comp,
+			homeAirports,
+			maxDaysBeforeComp,
+			false,
+			undefined,
+			() => attempt.abort(),
+			attempt.signal,
+			options
+		);
+		return !attempt.signal.aborted;
+	};
+
 	const showFirstPrice = async (comp: EnrichedCompetition) => {
 		firstPricesInFlight++;
+		if (await isCached(comp)) {
+			firstPricesInFlight--;
+			return;
+		}
 		const { fare, missed, noAnswer } = await findFirstPrice(
 			comp,
 			homeAirports,
@@ -1628,14 +1755,14 @@ export async function fetchFlightsForCompetitions(
 						{ ...options, patient: true }
 					);
 					if (signal?.aborted) return;
-					lookupsTakeTime = Date.now() - startedAt >= CACHED_SEARCH_MS;
+					if (lookedUp.has(id)) lookupsTakeTime = Date.now() - startedAt >= CACHED_SEARCH_MS;
 					if (noAnswer && !retryAt.has(id)) {
 						retryAt.set(id, Date.now() + NO_ANSWER_RETRY_MS);
 						bucket.push(comp);
 					}
 					// A second try that also got no answer must not wipe out fares from the first.
 					if (result.primary || !newFlights.get(id)?.primary) newFlights.set(id, result);
-					onUpdate(new Map(newFlights));
+					await show(id);
 				} catch {
 					if (signal?.aborted) return;
 				}
@@ -1647,6 +1774,7 @@ export async function fetchFlightsForCompetitions(
 	await runPhase(priority);
 	if (signal?.aborted) return newFlights;
 	await runPhase(deferred);
+	await drawing;
 
 	return newFlights;
 }

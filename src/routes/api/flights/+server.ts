@@ -1,21 +1,28 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { flightProvider } from '$lib/server/flights';
-import { getCache, setCache, deleteCache, TTL } from '$lib/server/cache';
+import { setCache, deleteCache, TTL } from '$lib/server/cache';
 import { withCoalesce } from '$lib/server/cache/coalesce';
-import type { FlightResult, FlightSearchResult, FlightSegmentRef } from '$lib/server/flights/types';
+import type { FlightResult, FlightSegmentRef } from '$lib/server/flights/types';
 import { encodeFlightSearch, buildFlightsUrl } from '$lib/server/flights/protobuf-encoder';
 import { QueueFullError } from '$lib/server/flights/request-queue';
+import {
+	DEFAULT_CURRENCY,
+	IATA_RE,
+	currencyKeySuffix,
+	flightCacheKeys,
+	googleFlightsUrl,
+	isAllowedMaxStops,
+	isSupportedCurrency,
+	readCachedAnswer
+} from '$lib/server/flights/route-cache';
 import { parseSegmentsParam, serializeSegmentsParam } from '$lib/utils/flight-segments';
 import { isValidDate } from '$lib/utils/validation';
 import { logger } from '$lib/server/logger';
 import { apiError } from '$lib/server/api-errors';
 
-const IATA_RE = /^[A-Z]{3}$/;
 /** Up to 7 airports per side, for a combined round-trip search. */
 const IATA_LIST_RE = /^[A-Z]{3}(,[A-Z]{3}){0,6}$/;
-const SUPPORTED_CURRENCIES = new Set(['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY']);
-const ALLOWED_MAX_STOPS = new Set(['0', '1', '2']);
 
 /**
  * GET /api/flights?origin=DEN&destination=LAX&departDate=YYYY-MM-DD[&returnDate=YYYY-MM-DD][&outboundDepartDate=YYYY-MM-DD][&outboundSegments=...][&currency=USD][&maxStops=0|1|2]
@@ -95,8 +102,8 @@ export const GET: RequestHandler = async ({ url }) => {
 		outboundSegments = parsed;
 	}
 
-	const currency = currencyParam !== null ? currencyParam.toUpperCase() : 'USD';
-	if (!SUPPORTED_CURRENCIES.has(currency)) {
+	const currency = currencyParam !== null ? currencyParam.toUpperCase() : DEFAULT_CURRENCY;
+	if (!isSupportedCurrency(currency)) {
 		return apiError(
 			'INVALID_PARAMETER',
 			'Unsupported currency (allowed: USD, EUR, GBP, CAD, AUD, JPY)',
@@ -106,7 +113,7 @@ export const GET: RequestHandler = async ({ url }) => {
 
 	let maxStops: number | undefined;
 	if (maxStopsParam !== null) {
-		if (!ALLOWED_MAX_STOPS.has(maxStopsParam)) {
+		if (!/^\d$/.test(maxStopsParam) || !isAllowedMaxStops(Number(maxStopsParam))) {
 			return apiError('INVALID_PARAMETER', 'Invalid maxStops (allowed: 0, 1, 2)', 400);
 		}
 		maxStops = Number(maxStopsParam);
@@ -118,11 +125,14 @@ export const GET: RequestHandler = async ({ url }) => {
 
 	// Build the Google Flights deep link (always available as fallback).
 	// maxStops is applied only to the deep link so the SQLite cache is not fragmented.
-	const tfs =
-		maxStops !== undefined
-			? encodeFlightSearch(origin, destination, departDate, returnDate, { maxStops })
-			: encodeFlightSearch(origin, destination, departDate, returnDate);
-	const fallbackUrl = buildFlightsUrl(tfs, currency);
+	const fallbackUrl = googleFlightsUrl(
+		origin,
+		destination,
+		departDate,
+		returnDate,
+		currency,
+		maxStops
+	);
 
 	// Optional round-trip booking link for return searches: origin is the comp airport
 	// and destination is the home airport, so swap them and pair outboundDepartDate → departDate.
@@ -158,50 +168,21 @@ export const GET: RequestHandler = async ({ url }) => {
 	const skipCache = url.searchParams.get('nocache') === '1';
 
 	const retSegment = returnDate ?? 'oneway';
-	const currSuffix = currency === 'USD' ? '' : ':' + currency;
+	const currSuffix = currencyKeySuffix(currency);
 	const keySuffix = isPairedReturn
 		? `rtret:${destination}:${origin}:${outboundDepartDate}:${departDate}:${serializeSegmentsParam(outboundSegments!)}${currSuffix}`
 		: `${origin}:${destination}:${departDate}:${retSegment}${currSuffix}`;
-
-	// Check positive cache
-	const cacheKey = `flights:${keySuffix}`;
-	if (!skipCache) {
-		const cached = getCache<FlightSearchResult>(cacheKey);
-		if (cached) {
-			return json({
-				...cached,
-				flights: enrichFlights(cached.flights),
-				fallbackUrl,
-				...rtExtra,
-				pricingMode
-			});
-		}
-	}
 
 	// Two separate negative-cache keys. emptyKey is the sticky "scrape said no
 	// inventory" signal that drives the client's no-inventory skip set; failKey
 	// is the transient "scrape errored" signal that surfaces as 503 so the
 	// client retries on refresh.
-	const emptyKey = `flights:empty:${keySuffix}`;
-	const failKey = `flights:fail:${keySuffix}`;
+	const { hit: cacheKey, empty: emptyKey, fail: failKey } = flightCacheKeys(keySuffix);
 
 	if (!skipCache) {
-		if (getCache<boolean>(emptyKey)) {
-			return json({
-				flights: [],
-				fetchedAt: new Date().toISOString(),
-				fallbackUrl,
-				...rtExtra,
-				pricingMode
-			});
-		}
-		if (getCache<boolean>(failKey)) {
-			return apiError('SCRAPE_UNAVAILABLE', 'Flight data temporarily unavailable', 503, {
-				fallbackUrl,
-				...rtExtra,
-				pricingMode
-			});
-		}
+		const getLinks = () => ({ fallbackUrl, ...rtExtra, pricingMode });
+		const cached = readCachedAnswer(keySuffix, getLinks, enrichFlights);
+		if (cached) return json(cached.body, { status: cached.status });
 	}
 
 	try {

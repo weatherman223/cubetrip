@@ -1,14 +1,36 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { fetchCompetitions, WCAApiError } from '$lib/server/wca';
+import type {
+	EnrichedCompetition,
+	EnrichedWCIF,
+	WCACompetition,
+	WCIFPublicData
+} from '$lib/server/wca/types';
+import { getCache } from '$lib/server/cache';
+import { delay } from '$lib/utils/delay';
+import { enrichWCIF } from '$lib/utils/enrich-wcif';
 import { isValidDate, isDateRangeValid } from '$lib/utils/validation';
 import { logger } from '$lib/server/logger';
 import { apiError } from '$lib/server/api-errors';
 
+function getCachedDetails(comp: WCACompetition): EnrichedWCIF | null {
+	const wcif = getCache<WCIFPublicData>(`wcif:${comp.id}`);
+	if (!wcif) return null;
+	try {
+		return enrichWCIF(comp.cancelled_at, wcif);
+	} catch (err) {
+		// One unreadable WCIF must not take down the whole list.
+		logger.warn({ err, id: comp.id }, 'could not read cached WCIF');
+		return null;
+	}
+}
+
 /**
  * GET /api/competitions?start=YYYY-MM-DD&end=YYYY-MM-DD
- * Returns WCA competitions in a date range (max 90 days) with wcif: null.
- * WCIF data is lazy-loaded per-card by the client via /api/wcif/:id.
+ * Returns WCA competitions in a date range (max 90 days). Competitions whose WCIF is
+ * already cached include it; the rest have wcif: null and the client lazy-loads
+ * them via /api/wcif/:id. This route never requests a WCIF from WCA itself.
  * Response: { competitions: EnrichedCompetition[], total: number, fetchedAt: string }
  */
 export const GET: RequestHandler = async ({ url }) => {
@@ -33,9 +55,12 @@ export const GET: RequestHandler = async ({ url }) => {
 
 	try {
 		const raw = await fetchCompetitions({ start, end });
-		// Return competitions immediately with wcif: null — the client
-		// lazy-loads WCIF per-card via /api/wcif and retryUnknownComps
-		const competitions = raw.map((comp) => ({ ...comp, wcif: null }));
+		const competitions: EnrichedCompetition[] = [];
+		for (const comp of raw) {
+			competitions.push({ ...comp, wcif: getCachedDetails(comp) });
+			// Hundreds of these in one go would hold up every other request for 20ms or more.
+			if (competitions.length % 50 === 0) await delay(0);
+		}
 		return json({ competitions, total: competitions.length, fetchedAt: new Date().toISOString() });
 	} catch (err) {
 		if (err instanceof WCAApiError) {

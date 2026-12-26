@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { makeEvent } from '$lib/test-utils/fixtures';
+import { makeCompetition, makeEvent, makeWCIF } from '$lib/test-utils/fixtures';
 
 vi.mock('@sveltejs/kit', () => ({
 	json: (body: unknown, init?: ResponseInit) => {
@@ -22,12 +22,17 @@ vi.mock('$lib/server/wca', () => {
 	}
 	return {
 		fetchCompetitions: vi.fn(),
+		fetchWCIF: vi.fn(),
 		WCAApiError
 	};
 });
 
+vi.mock('$lib/server/cache', () => ({ getCache: vi.fn(() => null) }));
+
 import { GET } from './+server';
-import { fetchCompetitions, WCAApiError } from '$lib/server/wca';
+import { fetchCompetitions, fetchWCIF, WCAApiError } from '$lib/server/wca';
+import { getCache } from '$lib/server/cache';
+import { enrichWCIF } from '$lib/utils/enrich-wcif';
 
 const event = (searchParams: Record<string, string>) =>
 	makeEvent('/api/competitions', searchParams);
@@ -36,6 +41,7 @@ describe('GET /api/competitions', () => {
 	beforeEach(() => {
 		vi.useFakeTimers({ now: new Date('2025-07-01T00:00:00Z') });
 		vi.mocked(fetchCompetitions).mockReset();
+		vi.mocked(getCache).mockReset().mockReturnValue(null);
 	});
 
 	afterEach(() => {
@@ -86,7 +92,42 @@ describe('GET /api/competitions', () => {
 		expect(body.error).not.toMatch(/unavailable/i);
 	});
 
-	it('returns competitions with wcif set to null on success', async () => {
+	it('includes the WCIF of competitions that have one cached, without asking WCA', async () => {
+		const open = makeWCIF();
+		const comps = [
+			makeCompetition({ id: 'Cached' }),
+			makeCompetition({ id: 'Cancelled', cancelled_at: '2025-06-20T00:00:00Z' }),
+			makeCompetition({ id: 'NotCached' })
+		];
+		vi.mocked(fetchCompetitions).mockResolvedValue(comps);
+		vi.mocked(getCache).mockImplementation((key) =>
+			key === 'wcif:Cached' || key === 'wcif:Cancelled' ? (open as never) : null
+		);
+
+		const response = await GET(event({ start: '2025-07-15', end: '2025-08-31' }));
+		const { competitions } = await response.json();
+		// The same shape the client builds for itself from /api/wcif/:id.
+		expect(competitions[0].wcif).toEqual(enrichWCIF(null, open));
+		expect(competitions[0].wcif.registrationStatus).toBe('open');
+		expect(competitions[1].wcif.registrationStatus).toBe('closed');
+		expect(competitions[2].wcif).toBeNull();
+		expect(fetchWCIF).not.toHaveBeenCalled();
+	});
+
+	it('still lists every competition when one cached WCIF is unreadable', async () => {
+		const comps = [makeCompetition({ id: 'Broken' }), makeCompetition({ id: 'Fine' })];
+		vi.mocked(fetchCompetitions).mockResolvedValue(comps);
+		vi.mocked(getCache).mockImplementation(
+			(key) => (key === 'wcif:Broken' ? { id: 'Broken' } : makeWCIF()) as never
+		);
+		const response = await GET(event({ start: '2025-07-15', end: '2025-08-31' }));
+		expect(response.status).toBe(200);
+		const { competitions } = await response.json();
+		expect(competitions[0].wcif).toBeNull();
+		expect(competitions[1].wcif.registrationStatus).toBe('open');
+	});
+
+	it('returns competitions with wcif set to null when none is cached', async () => {
 		const mockComps = [
 			{ id: 'TestComp2025', name: 'Test Comp', city: 'Denver', wcif: { some: 'data' } },
 			{ id: 'AnotherComp2025', name: 'Another Comp', city: 'LA', wcif: { other: 'data' } }

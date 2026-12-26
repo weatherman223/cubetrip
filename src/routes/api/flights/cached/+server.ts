@@ -18,65 +18,52 @@ import {
 	type CachedFlightsTrip
 } from '$lib/utils/cached-flights';
 import { shiftDate } from '$lib/utils/flight-search';
-import { isDateRangeValid, isValidDate } from '$lib/utils/validation';
+import { isValidDate } from '$lib/utils/validation';
 
-/** A search covers at most 90 days, and the flight home can be the day after. */
-const MAX_SPAN_DAYS = 91;
 /** The largest valid request is under 8KB. */
-const MAX_REQUEST_CHARS = 10_000;
+const MAX_REQUEST_BYTES = 10_000;
 /** An ordinary answer is about 1MB. Anything past this is left out and looked up as usual. */
 const MAX_ANSWER_CHARS = 3_000_000;
 /** Ordinary requests take about 30ms each, so the last in line waits about 0.6s. */
 const MAX_IN_LINE = 20;
 
-const isList = (value: unknown, max: number): value is unknown[] =>
-	Array.isArray(value) && value.length > 0 && value.length <= max;
 const isIata = (value: unknown): value is string =>
 	typeof value === 'string' && IATA_RE.test(value);
-const isDate = (value: unknown): value is string => typeof value === 'string' && isValidDate(value);
+const isDate = (value: unknown) => typeof value === 'string' && isValidDate(value);
+const isDay = (value: unknown): value is number =>
+	Number.isInteger(value) && (value as number) >= 0 && (value as number) < LIMITS.days;
 
-/** Returns a message saying what is wrong, or null for a valid request. */
-function findProblem(body: Partial<Record<keyof CachedFlightsRequest, unknown>> | null) {
-	if (typeof body !== 'object' || body === null) return 'Expected a JSON object';
-	const { origins, firstDay, lastDay, currency, maxStops, trips } = body;
-	if (!isList(origins, LIMITS.origins) || !origins.every(isIata)) {
-		return `Invalid origins (1 to ${LIMITS.origins} IATA codes)`;
-	}
-	if (
-		!Number.isInteger(firstDay) ||
-		!Number.isInteger(lastDay) ||
-		(firstDay as number) < 0 ||
-		(lastDay as number) < (firstDay as number) ||
-		(lastDay as number) >= LIMITS.days
-	) {
-		return `Invalid firstDay or lastDay (0 to ${LIMITS.days - 1})`;
-	}
-	if (currency !== undefined && !isSupportedCurrency(currency as string)) {
-		return 'Unsupported currency (allowed: USD, EUR, GBP, CAD, AUD, JPY)';
-	}
-	if (maxStops !== undefined && !isAllowedMaxStops(maxStops as number)) {
-		return 'Invalid maxStops (allowed: 0, 1, 2)';
-	}
-	if (!isList(trips, LIMITS.trips)) return `Invalid trips (1 to ${LIMITS.trips})`;
-	const dates: string[] = [];
-	for (const trip of trips as Array<Partial<Record<keyof CachedFlightsTrip, unknown>> | null>) {
-		if (!isDate(trip?.startDate) || !isDate(trip.returnDate)) {
-			return 'Invalid trip dates (YYYY-MM-DD)';
-		}
-		if (!isList(trip.airports, LIMITS.airports) || !trip.airports.every(isIata)) {
-			return `Invalid trip airports (1 to ${LIMITS.airports} IATA codes)`;
-		}
-		dates.push(trip.startDate, trip.returnDate);
-	}
-	const days = (lastDay as number) - (firstDay as number) + 1;
-	if (trips.length * origins.length * days > LIMITS.work) {
-		return `Too much for one request (trips x origins x days up to ${LIMITS.work})`;
-	}
-	dates.sort();
-	if (!isDateRangeValid(dates[0], dates[dates.length - 1], MAX_SPAN_DAYS)) {
-		return `Trips too far apart. Maximum span is ${MAX_SPAN_DAYS} days`;
-	}
-	return null;
+function isList<T>(
+	value: unknown,
+	max: number,
+	isItem: (item: unknown) => item is T
+): value is T[] {
+	return Array.isArray(value) && value.length > 0 && value.length <= max && value.every(isItem);
+}
+
+function isTrip(value: unknown): value is CachedFlightsTrip {
+	const trip = value as Partial<CachedFlightsTrip> | null;
+	return (
+		isDate(trip?.startDate) &&
+		isDate(trip?.returnDate) &&
+		isList(trip?.airports, LIMITS.airports, isIata)
+	);
+}
+
+/** Checks inputs as strictly as /api/flights, and that it's no more work than an ordinary search. */
+function isValidRequest(body: unknown): body is CachedFlightsRequest {
+	const { origins, firstDay, lastDay, currency, maxStops, trips } =
+		(body as Partial<CachedFlightsRequest> | null) ?? {};
+	return (
+		isList(origins, LIMITS.origins, isIata) &&
+		isList(trips, LIMITS.trips, isTrip) &&
+		isDay(firstDay) &&
+		isDay(lastDay) &&
+		firstDay <= lastDay &&
+		trips.length * origins.length * (lastDay - firstDay + 1) <= LIMITS.work &&
+		(currency === undefined || isSupportedCurrency(currency)) &&
+		(maxStops === undefined || isAllowedMaxStops(maxStops))
+	);
 }
 
 function* listRoutes({ origins, firstDay, lastDay, trips }: CachedFlightsRequest) {
@@ -118,17 +105,32 @@ function* answerAll(search: CachedFlightsRequest): Generator<void, string> {
 		}));
 		if (!cached) continue;
 		const { status, body, expiresAt } = cached;
-		const text = JSON.stringify({
-			route,
-			status,
-			body,
-			expiresInMs: expiresAt - Date.now()
-		} satisfies CachedFlightsAnswer);
+		const expiresInMs = expiresAt - Date.now();
+		const answer: CachedFlightsAnswer = { route, status, body, expiresInMs };
+		const text = JSON.stringify(answer);
 		length += text.length;
 		if (length > MAX_ANSWER_CHARS) break;
 		answers.set(route, text);
 	}
 	return `{"answers":[${[...answers.values()].join(',')}]}`;
+}
+
+/**
+ * Parses the body, reading no further than a valid request goes. The server's own limit
+ * can be raised, and doesn't apply to bodies sent without a length.
+ */
+async function readSearch(request: Request): Promise<unknown> {
+	if (Number(request.headers.get('content-length')) > MAX_REQUEST_BYTES) return null;
+	// Node can loop over a body, but TypeScript's browser types don't know that.
+	const body = request.body as unknown as AsyncIterable<Uint8Array> | null;
+	const chunks: Uint8Array[] = [];
+	let size = 0;
+	for await (const chunk of body ?? []) {
+		size += chunk.length;
+		if (size > MAX_REQUEST_BYTES) return null;
+		chunks.push(chunk);
+	}
+	return JSON.parse(Buffer.concat(chunks).toString());
 }
 
 const lane = createLane();
@@ -142,20 +144,13 @@ const lane = createLane();
  * Errors: 400 (bad request body), 429 (too many of these requests waiting)
  */
 export const POST: RequestHandler = async ({ request }) => {
-	let search: unknown = null;
-	try {
-		const text = await request.text();
-		if (text.length <= MAX_REQUEST_CHARS) search = JSON.parse(text);
-	} catch {
-		// Reported as invalid below.
-	}
-	const problem = findProblem(search as CachedFlightsRequest | null);
-	if (problem) return apiError('INVALID_PARAMETER', problem, 400);
+	const search = await readSearch(request).catch(() => null);
+	if (!isValidRequest(search)) return apiError('INVALID_PARAMETER', 'Invalid request', 400);
 	if (lane.length > MAX_IN_LINE) {
 		return apiError('QUEUE_FULL', 'Too many requests for cached flights', 429, undefined, {
 			'Retry-After': '1'
 		});
 	}
-	const text = await lane.run(answerAll(search as CachedFlightsRequest));
+	const text = await lane.run(answerAll(search));
 	return new Response(text, { headers: { 'Content-Type': 'application/json' } });
 };

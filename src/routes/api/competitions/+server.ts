@@ -1,3 +1,4 @@
+import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { fetchCompetitions, WCAApiError } from '$lib/server/wca';
 import type {
@@ -7,7 +8,7 @@ import type {
 	WCIFPublicData
 } from '$lib/server/wca/types';
 import { getCache } from '$lib/server/cache';
-import { createLane } from '$lib/server/take-turns';
+import { delay } from '$lib/utils/delay';
 import { enrichWCIF } from '$lib/utils/enrich-wcif';
 import { isValidDate, isDateRangeValid } from '$lib/utils/validation';
 import { logger } from '$lib/server/logger';
@@ -23,19 +24,6 @@ function getCachedDetails(comp: WCACompetition): EnrichedWCIF | null {
 		logger.warn({ err, id: comp.id }, 'could not read cached WCIF');
 		return null;
 	}
-}
-
-const lane = createLane();
-
-/** JSON text for each competition, written one at a time: together they pass 1MB. */
-function* describeAll(comps: WCACompetition[]): Generator<void, string[]> {
-	const texts: string[] = [];
-	for (const comp of comps) {
-		const enriched: EnrichedCompetition = { ...comp, wcif: getCachedDetails(comp) };
-		texts.push(JSON.stringify(enriched));
-		yield;
-	}
-	return texts;
 }
 
 /**
@@ -67,11 +55,13 @@ export const GET: RequestHandler = async ({ url }) => {
 
 	try {
 		const raw = await fetchCompetitions({ start, end });
-		const texts = await lane.run(describeAll(raw));
-		const rest = JSON.stringify({ total: raw.length, fetchedAt: new Date().toISOString() });
-		return new Response(`{"competitions":[${texts.join(',')}],${rest.slice(1)}`, {
-			headers: { 'Content-Type': 'application/json' }
-		});
+		const competitions: EnrichedCompetition[] = [];
+		for (const comp of raw) {
+			competitions.push({ ...comp, wcif: getCachedDetails(comp) });
+			// Hundreds of these in one go would hold up every other request for 20ms or more.
+			if (competitions.length % 50 === 0) await delay(0);
+		}
+		return json({ competitions, total: competitions.length, fetchedAt: new Date().toISOString() });
 	} catch (err) {
 		if (err instanceof WCAApiError) {
 			if (err.status === 429) {

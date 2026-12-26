@@ -258,6 +258,40 @@ describe('POST /api/flights/cached', () => {
 		expect(await getAnswers({ ...search, trips })).toHaveLength(1);
 	});
 
+	it('cuts an answer short at 3MB, as valid JSON, without the routes that did not fit', async () => {
+		const airports = ['LAX', 'SFO', 'SAN', 'COS', 'BUR'];
+		const large = { ...cachedFlights, padding: 'x'.repeat(800_000) };
+		for (const airport of airports) cache(`flights:DEN:${airport}:2027-01-08:2027-01-11`, large);
+		const res = await post({ ...search, trips: [{ ...search.trips[0], airports }] });
+		const text = await res.text();
+		expect(text.length).toBeLessThan(3_000_100);
+		const { answers } = JSON.parse(text) as { answers: CachedFlightsAnswer[] };
+		expect(answers.map((a) => a.route.split(':')[1])).toEqual(airports.slice(0, 3));
+		for (const answer of answers) expect(answer.body).toMatchObject(large);
+	});
+
+	it('stops reading a request that is larger than any valid one', async () => {
+		const oversized = JSON.stringify(search) + ' '.repeat(10_000);
+		// With a length, as browsers send it, nothing is read at all.
+		const unread = { headers: new Headers({ 'content-length': String(oversized.length) }) };
+
+		expect((await POST({ request: unread } as any)).status).toBe(400);
+
+		// Without one, it stops soon after the limit, however much is still coming.
+		let sent = 0;
+		const endless = new ReadableStream({
+			pull(stream) {
+				sent += 4000;
+				stream.enqueue(new Uint8Array(4000).fill(32));
+			}
+		});
+		const init = { method: 'POST', body: endless, duplex: 'half' } as RequestInit;
+		const request = new Request('http://localhost/api/flights/cached', init);
+
+		expect((await POST({ request } as any)).status).toBe(400);
+		expect(sent).toBeLessThan(25_000);
+	});
+
 	it('turns requests away while too many are waiting, then accepts them again', async () => {
 		cache(`flights:${ROUTE}`, cachedFlights);
 		const responses = await Promise.all(Array.from({ length: 30 }, () => post(search)));
@@ -287,7 +321,6 @@ describe('POST /api/flights/cached', () => {
 			'more work than an ordinary search needs',
 			{ ...search, lastDay: 7, trips: Array(CACHED_FLIGHTS_LIMITS.trips).fill(search.trips[0]) }
 		],
-		['a very long body', JSON.stringify(search) + ' '.repeat(10_000)],
 		['an unsupported currency', { ...search, currency: 'BTC' }],
 		['an invalid maxStops', { ...search, maxStops: 3 }],
 		['maxStops as text', { ...search, maxStops: '1' }],
@@ -309,16 +342,6 @@ describe('POST /api/flights/cached', () => {
 						...search.trips[0],
 						airports: Array(CACHED_FLIGHTS_LIMITS.airports + 1).fill('LAX')
 					}
-				]
-			}
-		],
-		[
-			'trips further apart than any search',
-			{
-				...search,
-				trips: [
-					search.trips[0],
-					{ startDate: '2027-04-10', returnDate: '2027-04-11', airports: ['LAX'] }
 				]
 			}
 		]

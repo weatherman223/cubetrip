@@ -2809,6 +2809,35 @@ describe('fetchFlightsForCompetitions', () => {
 			expect(onUpdate).toHaveBeenCalledTimes(1);
 		});
 
+		it('looks up every route that an answer cut short left out', async () => {
+			const comps = makeComps(3).map((c, i) => ({ ...c, start_date: `2025-08-1${5 + i}` }));
+			serve(() => false);
+			const expected = await search(comps).done;
+			const allRoutes = routeLookups();
+
+			serve(() => true);
+			const complete = global.fetch;
+			let kept: string[] = [];
+			global.fetch = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+				const res = await complete(url, init);
+				if (url !== batchUrl) return res;
+				const { answers } = await res.json();
+				const part = answers.slice(0, Math.floor(answers.length / 3));
+				kept = part.map((a: { route: string }) => a.route);
+				return new Response(JSON.stringify({ answers: part }));
+			});
+			expect(await search(comps).done).toEqual(expected);
+			const wasLeftOut = (url: string) => {
+				const p = new URL(url, 'http://localhost').searchParams;
+				const route = ['origin', 'destination', 'departDate', 'returnDate'].map((k) => p.get(k));
+				return !kept.includes(route.join(':'));
+			};
+			const leftOut = allRoutes.filter(wasLeftOut);
+			expect(leftOut.length).toBeGreaterThan(0);
+			expect(leftOut.length).toBeLessThan(allRoutes.length);
+			expect(routeLookups().sort()).toEqual(leftOut.sort());
+		});
+
 		it('falls back to looking up every route when the batch fails', async () => {
 			const comps = makeComps(3);
 			serve(() => false);

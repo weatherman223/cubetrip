@@ -39,7 +39,11 @@
 		type UserPreferences
 	} from '$lib/stores/preferences.svelte';
 	import { bookmarks, type BookmarkedComp } from '$lib/stores/bookmarks.svelte';
-	import { afterChoosingAgain, shouldChooseAgain } from '$lib/utils/flight-choice';
+	import {
+		afterChoosingAgain,
+		noteChoosingAgain,
+		shouldChooseAgain
+	} from '$lib/utils/flight-choice';
 	import { haversine, haversineMiles } from '$lib/utils/distance';
 	import { applyLocationFilters } from '$lib/utils/competition-filters';
 	import { untrack } from 'svelte';
@@ -1230,15 +1234,19 @@
 	}
 
 	// A search that is still running looks after its own. Once it has ended, they are
-	// searched again here, one after another.
-	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- only guards against doing one twice
-	const choosingAgain = new Set<string>();
+	// searched again here, one after another. Each one that ends wakes this up for the next,
+	// also when the filter changed meanwhile or nothing came of it.
+	let isChoosingAgain = $state(false);
 	$effect(() => {
-		if (flightsLoading) return;
-		const id = wcifScopedCompetitions.find((c) => needsNewFlights(c))?.id;
-		if (!id || choosingAgain.has(id)) return;
-		choosingAgain.add(id);
-		untrack(() => regenerateCompFlights(id, true)).finally(() => choosingAgain.delete(id));
+		if (flightsLoading || isChoosingAgain) return;
+		const next = wcifScopedCompetitions.find((c) => needsNewFlights(c));
+		const outdated = next && flights.get(next.id);
+		if (!outdated) return;
+		untrack(() => {
+			noteChoosingAgain(outdated);
+			isChoosingAgain = true;
+			regenerateCompFlights(next.id, true).finally(() => (isChoosingAgain = false));
+		});
 	});
 
 	function backfillOutboundSegments(

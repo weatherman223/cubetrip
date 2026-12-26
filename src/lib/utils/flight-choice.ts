@@ -40,6 +40,16 @@ export function isChoiceOutdated(
 }
 
 /**
+ * Makes the last answer for `data` a no until the schedule or the details change again. For
+ * when a search starts because of it: that can end without replacing `data`, and must not
+ * start over for the same reason then.
+ */
+export function noteChoosingAgain(data: CompFlightData): void {
+	const last = remembered.get(data);
+	if (last) last.answer = false;
+}
+
+/**
  * Whether to search a competition again on its own, so that its card shows what a fresh
  * search would. Not after an edit on the card itself: that has a RE-SEARCH button.
  */

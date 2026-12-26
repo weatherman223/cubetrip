@@ -673,6 +673,7 @@ export async function searchFlightsForComp(
 		noInventory: skipCache ? undefined : new Set<string>()
 	}));
 
+	const withoutDetails = comp.wcif === null ? { withoutDetails: true as const } : {};
 	const allResults: OriginDayResult[] = [];
 	const allFailedProbes: FailedAirportProbe[] = [];
 	let globalFallbackUrl: string | null = null;
@@ -794,6 +795,7 @@ export async function searchFlightsForComp(
 			cheaperFromAlt: null,
 			fallbackUrl: globalFallbackUrl,
 			...(failedAirports.length > 0 ? { failedAirports } : {}),
+			...withoutDetails,
 			itineraries: [],
 			returnDateUsed: returnDate,
 			currency
@@ -905,6 +907,7 @@ export async function searchFlightsForComp(
 		fallbackUrl: chosen.primary.fallbackUrl ?? globalFallbackUrl,
 		nearestAirportIata: chosen.nearestAirportIata,
 		...(failedAirports.length > 0 ? { failedAirports } : {}),
+		...withoutDetails,
 		itineraries,
 		returnDateUsed: returnDate,
 		currency
@@ -1470,6 +1473,10 @@ export async function fetchFlightsForCompetitions(
 	const retryAt = new Map<string, number>();
 	const isDue = (c: EnrichedCompetition) => (retryAt.get(c.id) ?? 0) <= Date.now();
 
+	// Details only load for competitions the event filter shows, so hidden ones are searched
+	// without. If the filter changes and their details arrive after all, they get another turn.
+	const searchedAgain = new Set<string>();
+
 	// First prices: one lookup per competition, so a card can show a price long before all
 	// its lookups are done. The full search doesn't depend on them in any way.
 	const awaitingFirstPrice = new Set(options?.onFirstPrice ? nonDriveable.map((c) => c.id) : []);
@@ -1536,6 +1543,13 @@ export async function fetchFlightsForCompetitions(
 			if (firstPricesInFlight > 0 && !firstPricesWork && Date.now() < headStartEnds) {
 				await abortableSleep(HEAD_START_POLL_MS, signal);
 				continue;
+			}
+			for (const c of nonDriveable) {
+				if (!c.wcif || !newFlights.get(c.id)?.withoutDetails) continue;
+				if (searchedAgain.has(c.id) || bucket.includes(c)) continue;
+				searchedAgain.add(c.id);
+				awaitingFirstPrice.delete(c.id); // its card shows the earlier fare meanwhile
+				bucket.push(c);
 			}
 			const rank = options?.getRank?.();
 			let idx = findTopOnScreen(bucket, rank, (c) => c.wcif !== null && isDue(c));

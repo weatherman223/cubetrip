@@ -1169,7 +1169,14 @@
 					departureBufferMinutes: prefs.departureBufferMinutes
 				}
 			);
-			flights.set(compId, result);
+			// A repeat that got no answer, e.g. offline, keeps the earlier fare and offers a retry.
+			const before = flights.get(compId);
+			const failed =
+				before?.withoutDetails && before.primary && !result.primary && result.failedAirports;
+			flights.set(
+				compId,
+				failed ? { ...before, withoutDetails: undefined, failedAirports: failed } : result
+			);
 			lastSearchedSchedule.set(compId, {
 				activeEventsKey: [...(activeEvents ?? [])].sort().join(','),
 				leaveEarlyLocal
@@ -1193,12 +1200,30 @@
 					});
 				}
 			}
-			setRefreshStatus(compId, 'done');
+			setRefreshStatus(compId, failed ? 'error' : 'done');
 		} catch {
 			setRefreshStatus(compId, 'error');
 		}
 		setTimeout(() => setRefreshStatus(compId, null), 2500);
 	}
+
+	// A search that is still running repeats competitions it did without their details by
+	// itself. Once it has ended, they are repeated here, one after another.
+	$effect(() => {
+		if (flightsLoading) return;
+		const { skipClosedFlights, driveableRadius } = preferences.current;
+		const next = wcifScopedCompetitions.find(
+			(c) =>
+				c.wcif &&
+				flights.get(c.id)?.withoutDetails &&
+				(distances.get(c.id) ?? Infinity) > driveableRadius &&
+				!(skipClosedFlights && c.wcif.registrationStatus === 'closed')
+		);
+		if (!next) return;
+		untrack(() => {
+			if (refreshStatuses.get(next.id) !== 'flights') regenerateCompFlights(next.id);
+		});
+	});
 
 	function backfillOutboundSegments(
 		data: CompFlightData,

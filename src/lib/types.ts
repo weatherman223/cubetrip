@@ -37,6 +37,8 @@ export interface CompFlightData {
 	/** Routes that errored during search (so user can manually refresh) */
 	failedAirports?: FailedAirportProbe[];
 	itineraries?: AirportFlight[];
+	/** Chosen before the competition's details had loaded, so without knowing its schedule */
+	withoutDetails?: true;
 	returnDateUsed?: string;
 	returnItineraries?: FlightResult[];
 	returnRoute?: { origin: string; destination: string } | null;

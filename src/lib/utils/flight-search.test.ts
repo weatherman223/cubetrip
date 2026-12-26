@@ -2963,7 +2963,9 @@ describe('fetchFlightsForCompetitions', () => {
 				withFirstPrices = true,
 				pending = () => false,
 				signal,
-				maxStops
+				maxStops,
+				getRank = () => new Map(comps.map((c, i) => [c.id, i])),
+				onUpdate = vi.fn()
 			}: {
 				homes?: string[];
 				lookupMs?: number;
@@ -2971,6 +2973,8 @@ describe('fetchFlightsForCompetitions', () => {
 				pending?: () => boolean;
 				signal?: AbortSignal;
 				maxStops?: number;
+				getRank?: () => ReadonlyMap<string, number>;
+				onUpdate?: (flights: Map<string, CompFlightData>) => void;
 			} = {}
 		) {
 			const searches: Search[] = [];
@@ -2988,7 +2992,7 @@ describe('fetchFlightsForCompetitions', () => {
 				homes,
 				new Map(comps.map((c) => [c.id, 2000])),
 				500,
-				vi.fn(),
+				onUpdate,
 				3,
 				undefined,
 				true,
@@ -2997,7 +3001,7 @@ describe('fetchFlightsForCompetitions', () => {
 				{
 					maxStops,
 					detailsPending: pending,
-					getRank: () => new Map(comps.map((c, i) => [c.id, i])),
+					getRank,
 					onFirstPrice: withFirstPrices
 						? (id, { flight }) =>
 								first.push([id, `${flight.origin}-${flight.destination}`, flight.price])
@@ -3137,6 +3141,39 @@ describe('fetchFlightsForCompetitions', () => {
 				);
 			}
 		);
+
+		it('searches a hidden competition again once the filter shows it and its details load', async () => {
+			// Hidden by the event filter: no details, no place on screen, searched all the same.
+			const comps = Array.from({ length: 12 }, (_, i) => comp(`C${i}`, { wcif: null }));
+			const [changed] = comps;
+			const seen: Array<CompFlightData | undefined> = [];
+			const { searches, promise } = run(
+				comps,
+				// Landing on the first day counts as late, until the schedule says it starts at noon.
+				({ origin, departDate }) =>
+					departDate === '2025-08-14'
+						? [fare(origin, 'LAX', 100, '2025-08-15T06:00:00')]
+						: [fare(origin, 'LAX', 300)],
+				{
+					getRank: () => new Map(changed.wcif ? [[changed.id, 0]] : []),
+					onUpdate: (flights) => seen.push(flights.get(changed.id))
+				}
+			);
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(seen.at(-1)).toMatchObject({ withoutDetails: true });
+			expect(seen.at(-1)?.primary?.flight.price).toBe(300);
+
+			changed.wcif = { ...wcif('open'), scheduleStartTime: '2025-08-15T12:00:00Z' };
+			await vi.runAllTimersAsync();
+			const flights = await promise;
+			expect(flights.get(changed.id)?.primary?.flight.price).toBe(100);
+			expect(flights.get(changed.id)?.withoutDetails).toBeUndefined();
+			expect(flights.get('C1')?.withoutDetails).toBe(true);
+			// Two results, a fare on the card throughout, and no first price on top of it
+			expect(new Set(seen).size).toBe(2);
+			expect(seen.every((f) => f?.primary)).toBe(true);
+			expect(searches.some(isCombined)).toBe(false);
+		});
 
 		it('stops when full searches are answered at once, from the cache', async () => {
 			const comps = Array.from({ length: 30 }, (_, i) => comp(`C${i}`));

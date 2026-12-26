@@ -2,7 +2,12 @@ import type { EnrichedCompetition } from '$lib/server/wca/types';
 import type { FlightResult, FlightSearchResult, FlightSegmentRef } from '$lib/server/flights/types';
 import type { AirportFlight, CompFlightData, FailedAirportProbe } from '$lib/types';
 import { findNearestAirports } from './airport-lookup';
-import { addMinutesToLocal, computeEffectiveWindow, getMissedEvents } from './enrich-wcif';
+import {
+	addMinutesToLocal,
+	computeEffectiveWindow,
+	getMissedEvents,
+	getRegistrationStatus
+} from './enrich-wcif';
 import { serializeSegmentsParam } from './flight-segments';
 
 interface FlightApiResponse extends FlightSearchResult {
@@ -1356,7 +1361,8 @@ export async function fetchFlightsForCompetitions(
 	// When skipClosed is on, deferred is dropped entirely.
 	// Details can still be arriving while this runs, so status is checked when a
 	// comp is picked, not up front.
-	const isClosed = (c: EnrichedCompetition) => c.wcif?.registrationStatus === 'closed';
+	const isClosed = (c: EnrichedCompetition) =>
+		c.wcif !== null && getRegistrationStatus(c) === 'closed';
 	const priority = [...nonDriveable];
 	const deferred: EnrichedCompetition[] = [];
 

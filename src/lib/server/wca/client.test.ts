@@ -3,13 +3,19 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 vi.mock('$lib/server/cache', () => ({
 	getCache: vi.fn(() => null),
 	setCache: vi.fn(),
-	TTL: { COMPETITIONS: 3600000, WCIF: 7200000, FLIGHTS: 43200000 }
+	TTL: { COMPETITIONS: 3600000, WCIF: 7200000, REGISTRATION_STATUS: 300000, FLIGHTS: 43200000 }
 }));
 vi.mock('$lib/server/cache/coalesce', () => ({
 	withCoalesce: vi.fn((_key: string, fn: () => Promise<unknown>) => fn())
 }));
-import { parseLinkHeader, WCAApiError, fetchCompetitions, fetchWCIF } from './client';
-import { wcaBudget } from './request-budget';
+import {
+	parseLinkHeader,
+	WCAApiError,
+	fetchCompetitions,
+	fetchRegistrationStatuses,
+	fetchWCIF
+} from './client';
+import { wcaBudget, WCA_LIST_LIMIT } from './request-budget';
 import { getCache, setCache } from '$lib/server/cache';
 import { makeCompetition, makeWCIF } from '$lib/test-utils/fixtures';
 
@@ -315,5 +321,102 @@ describe('fetchWCIF', () => {
 
 		const result = await fetchWCIF('TestComp2025');
 		expect(result.competitorCount).toBe(0);
+	});
+});
+
+describe('fetchRegistrationStatuses', () => {
+	const range = { start: '2025-08-01', end: '2025-08-31' };
+
+	/** WCA with `count` competitions, answering each batch with `answer(ids)`. */
+	function mockWca(count: number, answer: (ids: string[]) => Promise<Response>) {
+		const list = Array.from({ length: count }, (_, i) => makeCompetition({ id: `Comp${i}` }));
+		const batches: string[][] = [];
+		vi.mocked(fetch).mockImplementation((url, init) => {
+			if (!String(url).endsWith('/registration-data')) return mockFetchResponse(list);
+			expect(init).toMatchObject({
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' }
+			});
+			const { ids } = JSON.parse(String(init?.body));
+			batches.push(ids);
+			return answer(ids);
+		});
+		return batches;
+	}
+	const allAre = (registration_status: string) => (ids: string[]) =>
+		mockFetchResponse(ids.map((id) => ({ id, registration_status })));
+
+	beforeEach(() => {
+		vi.useFakeTimers({ now: new Date('2025-07-01T00:00:00Z') });
+	});
+
+	async function run() {
+		const result = fetchRegistrationStatuses(range);
+		await vi.runAllTimersAsync();
+		return result;
+	}
+
+	it.each([
+		['open', 'open'],
+		['full', 'waitlist'],
+		['not_yet_opened', 'not-open-yet'],
+		['past', 'closed']
+	])('reads %s as %s', async (fromWca, status) => {
+		mockWca(1, allAre(fromWca));
+		expect(await run()).toEqual({ Comp0: { status, fetchedAt: Date.now() } });
+	});
+
+	it('asks for 100 at a time, within the shared budget', async () => {
+		const batches = mockWca(250, allAre('open'));
+		expect(Object.keys(await run())).toHaveLength(250);
+		expect(batches.map((ids) => ids.length)).toEqual([100, 100, 50]);
+		// One for the list, three for the batches
+		expect(wcaBudget.tryClaim).toHaveBeenCalledTimes(4);
+		expect(wcaBudget.tryClaim).toHaveBeenLastCalledWith(WCA_LIST_LIMIT);
+	});
+
+	it('gives up on a batch after 5 seconds, because details wait behind it', async () => {
+		const timeout = vi.spyOn(AbortSignal, 'timeout');
+		mockWca(1, allAre('open'));
+		await run();
+		expect(timeout).toHaveBeenLastCalledWith(5_000);
+		const [, init] = vi.mocked(fetch).mock.lastCall!;
+		expect(init?.signal).toBe(timeout.mock.results.at(-1)!.value);
+	});
+
+	it('leaves out only the batch WCA refuses, without asking again', async () => {
+		const batches = mockWca(150, (ids) =>
+			ids.includes('Comp0') ? mockFetchResponse({ error: 'not found' }, 404) : allAre('full')(ids)
+		);
+		const statuses = await run();
+		expect(Object.keys(statuses)).toHaveLength(50);
+		expect(statuses.Comp100.status).toBe('waitlist');
+		expect(batches).toHaveLength(2);
+	});
+
+	it.each([
+		['no list', { message: 'moved' }],
+		['a status it has never sent', [{ id: 'Comp0', registration_status: 'paused' }]],
+		['nothing', []]
+	])('has no statuses when WCA answers with %s', async (_what, body) => {
+		mockWca(1, () => mockFetchResponse(body));
+		expect(await run()).toEqual({});
+	});
+
+	it('does not ask about an empty list, which WCA would refuse', async () => {
+		const batches = mockWca(0, allAre('open'));
+		expect(await run()).toEqual({});
+		expect(batches).toHaveLength(0);
+	});
+
+	it('keeps answers for 5 minutes', async () => {
+		const batches = mockWca(1, allAre('open'));
+		const statuses = await run();
+		expect(setCache).toHaveBeenLastCalledWith(expect.any(String), statuses, 300000);
+
+		const [key] = vi.mocked(setCache).mock.lastCall!;
+		vi.mocked(getCache).mockImplementation((k) => (k === key ? statuses : null));
+		expect(await run()).toEqual(statuses);
+		expect(batches).toHaveLength(1);
 	});
 });

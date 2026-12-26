@@ -1,5 +1,10 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import type { WCIFPublicData, WCIFActivity, EnrichedCompetition } from '$lib/server/wca/types';
+import type {
+	WCIFPublicData,
+	WCIFActivity,
+	EnrichedCompetition,
+	RegistrationAnswer
+} from '$lib/server/wca/types';
 import {
 	enrichWCIF,
 	computeRegistrationStatus,
@@ -193,6 +198,97 @@ describe('getRegistrationStatus', () => {
 							const { list, details } = statuses(now, cancelled, registered, onTheSpot);
 							expect(possible[list], `${now} ${list} -> ${details}`).toContain(details);
 						}
+	});
+
+	describe('with the answer from WCA', () => {
+		const MINUTE = 60_000;
+		const askedAt = Date.parse('2025-06-01T12:00:00Z');
+
+		function statusWith(
+			answer: RegistrationAnswer['status'],
+			options: {
+				/** Minutes from the answer to the details. Left out: no details. */
+				detailsAfter?: number;
+				registered?: number;
+				onTheSpot?: boolean;
+				cancelled?: boolean;
+				opens?: number;
+				closes?: number;
+			} = {}
+		) {
+			const { detailsAfter, registered = 50, onTheSpot = false, cancelled = false } = options;
+			vi.useFakeTimers({ now: askedAt + 8 * MINUTE });
+			const iso = (minutes: number) => new Date(askedAt + minutes * MINUTE).toISOString();
+			const comp = makeEnrichedCompetition({
+				registration_open: iso(options.opens ?? -9999),
+				registration_close: iso(options.closes ?? 9999),
+				cancelled_at: cancelled ? iso(-60) : null
+			});
+			comp.registrationAnswer = { status: answer, fetchedAt: askedAt };
+			if (detailsAfter !== undefined) {
+				const wcif = makeWcif({ competitorCount: registered });
+				wcif.fetchedAt = askedAt + detailsAfter * MINUTE;
+				wcif.registrationInfo.openTime = comp.registration_open;
+				wcif.registrationInfo.closeTime = comp.registration_close;
+				wcif.registrationInfo.onTheSpotRegistration = onTheSpot;
+				comp.wcif = enrichWCIF(comp.cancelled_at, wcif);
+			}
+			return getRegistrationStatus(comp);
+		}
+
+		it('settles open or full before the details load', () => {
+			expect(statusWith('open')).toBe('open');
+			expect(statusWith('waitlist')).toBe('waitlist');
+		});
+
+		it('beats older details, both ways', () => {
+			expect(statusWith('waitlist', { detailsAfter: -1, registered: 50 })).toBe('waitlist');
+			expect(statusWith('open', { detailsAfter: -1, registered: 100 })).toBe('open');
+			expect(statusWith('closed', { detailsAfter: -1, registered: 50 })).toBe('closed');
+		});
+
+		it('beats details cached before they had a time', () => {
+			vi.useFakeTimers({ now: askedAt });
+			const comp = makeEnrichedCompetition({ wcif: enrichWCIF(null, makeWcif()) });
+			comp.registrationAnswer = { status: 'waitlist', fetchedAt: askedAt };
+			comp.registration_close = '2025-12-31T00:00:00Z';
+			expect(getRegistrationStatus(comp)).toBe('waitlist');
+		});
+
+		it('gives way to newer details', () => {
+			expect(statusWith('open', { detailsAfter: 1, registered: 100 })).toBe('waitlist');
+			expect(statusWith('closed', { detailsAfter: 1 })).toBe('open');
+		});
+
+		it('stays full for 5 minutes, because details leave out paid registrations', () => {
+			expect(statusWith('waitlist', { detailsAfter: 5, registered: 99 })).toBe('waitlist');
+			expect(statusWith('waitlist', { detailsAfter: 6, registered: 99 })).toBe('open');
+		});
+
+		it('beats the dates in the list when those have changed', () => {
+			expect(statusWith('closed')).toBe('closed');
+			expect(statusWith('open', { closes: -60 })).toBe('open');
+			// Even in the last moment the list still calls open
+			expect(statusWith('closed', { closes: 8 })).toBe('closed');
+			expect(statusWith('not-open-yet', { opens: -60 })).toBe('not-open-yet');
+		});
+
+		it('gives way to the clock when registration opens or closes after it', () => {
+			expect(statusWith('not-open-yet', { opens: 3 })).toBe('open-unchecked');
+			expect(statusWith('open', { closes: 3 })).toBe('closed');
+			expect(statusWith('waitlist', { closes: 3, detailsAfter: -1 })).toBe('closed');
+			expect(statusWith('open', { closes: 3, detailsAfter: -1, onTheSpot: true })).toBe(
+				'on-the-spot'
+			);
+			// WCA can have worked its answer out 5 minutes before sending it
+			expect(statusWith('not-open-yet', { opens: -3 })).toBe('open-unchecked');
+			expect(statusWith('waitlist', { opens: -3 })).toBe('waitlist');
+		});
+
+		it('leaves cancellations and on-the-spot entries to the other sources', () => {
+			expect(statusWith('open', { cancelled: true })).toBe('closed');
+			expect(statusWith('closed', { detailsAfter: -1, onTheSpot: true })).toBe('on-the-spot');
+		});
 	});
 });
 

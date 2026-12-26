@@ -82,11 +82,20 @@ export interface WCIFPublicData {
 	competitorCount: number;
 	registrationInfo: WCIFRegistrationInfo;
 	schedule: WCIFSchedule;
+	/** When WCA sent this (epoch ms). Missing in records cached by older versions. */
+	fetchedAt?: number;
 }
 
 // ── Enriched Competition (WCA + WCIF merged) ───────────────────────
 
 export type RegistrationStatus = 'open' | 'waitlist' | 'on-the-spot' | 'not-open-yet' | 'closed';
+
+/** WCA's own word on a competition's registration. It says nothing about on-the-spot entries. */
+export interface RegistrationAnswer {
+	status: Exclude<RegistrationStatus, 'on-the-spot'>;
+	/** When WCA sent this (epoch ms). */
+	fetchedAt: number;
+}
 
 export interface EventScheduleRound {
 	activityCode: string;
@@ -119,9 +128,13 @@ export interface EnrichedWCIF {
 	baseEntryFee?: number | null;
 	currencyCode?: string | null;
 	eventSchedules?: Record<string, EventScheduleWindow>;
+	/** When WCA sent these details (epoch ms). */
+	fetchedAt?: number;
 }
 
 /** WCA competition enriched with WCIF data. wcif is null if WCIF fetch failed. */
 export interface EnrichedCompetition extends WCACompetition {
 	wcif: EnrichedWCIF | null;
+	/** Read the status through getRegistrationStatus, which weighs this against `wcif`. */
+	registrationAnswer?: RegistrationAnswer;
 }

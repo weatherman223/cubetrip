@@ -74,8 +74,6 @@ const stmtSet = db.prepare(
 );
 const stmtDeleteByKey = db.prepare('DELETE FROM cache WHERE key = ?');
 const stmtClean = db.prepare('DELETE FROM cache WHERE expires_at < ?');
-// Answered from the primary key's index alone, without reading the (large) values.
-const stmtKeys = db.prepare('SELECT key FROM cache WHERE key >= ? AND key < ?').pluck();
 
 export interface CacheEntry<T> {
 	value: T;
@@ -101,14 +99,6 @@ export function getCacheEntry<T>(key: string): CacheEntry<T> | null {
 
 export function getCache<T>(key: string): T | null {
 	return getCacheEntry<T>(key)?.value ?? null;
-}
-
-/**
- * Keys from `from` up to but not including `until`, expired rows included.
- * A cheap way to find out what is worth reading when most lookups would miss.
- */
-export function listCacheKeys(from: string, until: string): string[] {
-	return stmtKeys.all(from, until) as string[];
 }
 
 export function setCache<T>(key: string, value: T, ttlMs: number): void {

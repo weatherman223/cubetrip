@@ -1,20 +1,20 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { flightProvider } from '$lib/server/flights';
-import { getCache, setCache, deleteCache, TTL } from '$lib/server/cache';
+import { setCache, deleteCache, TTL } from '$lib/server/cache';
 import { withCoalesce } from '$lib/server/cache/coalesce';
-import type { FlightResult, FlightSearchResult, FlightSegmentRef } from '$lib/server/flights/types';
+import type { FlightResult, FlightSegmentRef } from '$lib/server/flights/types';
 import { encodeFlightSearch, buildFlightsUrl } from '$lib/server/flights/protobuf-encoder';
 import { QueueFullError } from '$lib/server/flights/request-queue';
 import {
 	DEFAULT_CURRENCY,
 	IATA_RE,
 	currencyKeySuffix,
-	emptyFlightResult,
 	flightCacheKeys,
 	googleFlightsUrl,
 	isAllowedMaxStops,
-	isSupportedCurrency
+	isSupportedCurrency,
+	readCachedAnswer
 } from '$lib/server/flights/route-cache';
 import { parseSegmentsParam, serializeSegmentsParam } from '$lib/utils/flight-segments';
 import { isValidDate } from '$lib/utils/validation';
@@ -172,36 +172,10 @@ export const GET: RequestHandler = async ({ url }) => {
 	// client retries on refresh.
 	const { hit: cacheKey, empty: emptyKey, fail: failKey } = flightCacheKeys(keySuffix);
 
-	// Check positive cache. /api/flights/cached answers in this same order.
 	if (!skipCache) {
-		const cached = getCache<FlightSearchResult>(cacheKey);
-		if (cached) {
-			return json({
-				...cached,
-				flights: enrichFlights(cached.flights),
-				fallbackUrl,
-				...rtExtra,
-				pricingMode
-			});
-		}
-	}
-
-	if (!skipCache) {
-		if (getCache<boolean>(emptyKey)) {
-			return json({
-				...emptyFlightResult(),
-				fallbackUrl,
-				...rtExtra,
-				pricingMode
-			});
-		}
-		if (getCache<boolean>(failKey)) {
-			return apiError('SCRAPE_UNAVAILABLE', 'Flight data temporarily unavailable', 503, {
-				fallbackUrl,
-				...rtExtra,
-				pricingMode
-			});
-		}
+		const getLinks = () => ({ fallbackUrl, ...rtExtra, pricingMode });
+		const cached = readCachedAnswer(keySuffix, getLinks, enrichFlights);
+		if (cached) return json(cached.body, { status: cached.status });
 	}
 
 	try {

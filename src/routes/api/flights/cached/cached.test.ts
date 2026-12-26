@@ -142,6 +142,67 @@ describe('POST /api/flights/cached', () => {
 		});
 	});
 
+	it('agrees with /api/flights on every route, whatever is in the cache', async () => {
+		// Few enough routes that rows often collide, and the same choices on every run.
+		let seed = 1;
+		const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+		const pick = <T>(list: readonly T[]): T => list[random(list.length)];
+		const origins = ['DEN', 'COS'];
+		const airports = ['LAX', 'SFO', 'SAN', 'COS'];
+		const departDates = ['2027-01-06', '2027-01-07', '2027-01-08'];
+		const values = {
+			'': [cachedFlights],
+			'empty:': [true, '2026-12-31T23:00:00Z'],
+			'fail:': [true]
+		};
+		const seen = { cached: 0, missing: 0 };
+
+		for (let round = 0; round < 40; round++) {
+			for (const key of keys.splice(0)) deleteCache(key);
+			for (let i = 0; i < 120; i++) {
+				const kind = pick(['', 'empty:', 'fail:'] as const);
+				const back = pick(['2027-01-11', '2027-01-12', 'oneway']);
+				const route = [pick(origins), pick(airports), pick(departDates), back].join(':');
+				// Expired, expiring at this very moment, or still valid.
+				const ttl = pick([-1, 0, HOUR]);
+				cache(`flights:${kind}${route}${pick(['', ':EUR'])}`, pick<unknown>(values[kind]), ttl);
+			}
+			const currency = pick(['USD', 'EUR']);
+			const maxStops = pick([undefined, 0, 1]);
+			const returnDate = pick(['2027-01-11', '2027-01-12']);
+			const trips = [{ startDate: '2027-01-09', returnDate, airports }];
+			const answers = await getAnswers({ ...search, origins, currency, maxStops, trips });
+			const byRoute = new Map(answers.map((a) => [a.route, a]));
+
+			for (const origin of origins)
+				for (const destination of airports.filter((a) => a !== origin))
+					for (const departDate of departDates) {
+						const route = [origin, destination, departDate, returnDate].join(':');
+						const params = { origin, destination, departDate, returnDate, currency };
+						const stops: Record<string, string> =
+							maxStops === undefined ? {} : { maxStops: String(maxStops) };
+						vi.mocked(flightProvider.searchFlights).mockClear();
+						const single = await GET(makeEvent('/api/flights', { ...params, ...stops }));
+						const answer = byRoute.get(route);
+						byRoute.delete(route);
+						seen[answer ? 'cached' : 'missing']++;
+						// Left out of the batch exactly when /api/flights has to look it up.
+						expect(flightProvider.searchFlights).toHaveBeenCalledTimes(answer ? 0 : 1);
+						if (answer) {
+							expect(answer.status).toBe(single.status);
+							expect(answer.body).toEqual(await single.json());
+						} else {
+							// That lookup failed (see beforeEach), which it also remembers.
+							keys.push(`flights:fail:${route}${currency === 'EUR' ? ':EUR' : ''}`);
+						}
+					}
+			expect(byRoute.size).toBe(0);
+		}
+		// Both have to be common for this to mean anything.
+		expect(seen.cached).toBeGreaterThan(200);
+		expect(seen.missing).toBeGreaterThan(200);
+	});
+
 	it('leaves out what is not cached, instead of looking it up', async () => {
 		expect(await getAnswers()).toEqual([]);
 		expect(flightProvider.searchFlights).not.toHaveBeenCalled();
@@ -197,6 +258,16 @@ describe('POST /api/flights/cached', () => {
 		expect(await getAnswers({ ...search, trips })).toHaveLength(1);
 	});
 
+	it('turns requests away while too many are waiting, then accepts them again', async () => {
+		cache(`flights:${ROUTE}`, cachedFlights);
+		const responses = await Promise.all(Array.from({ length: 30 }, () => post(search)));
+		const statuses = responses.map((r) => r.status);
+		expect(statuses.filter((s) => s === 200)).toHaveLength(21);
+		expect(statuses.filter((s) => s === 429)).toHaveLength(9);
+		expect(responses.find((r) => r.status === 429)?.headers.get('retry-after')).toBe('1');
+		expect(await getAnswers()).toHaveLength(1);
+	});
+
 	it.each([
 		['not JSON', 'nope{'],
 		['null', null],
@@ -212,6 +283,11 @@ describe('POST /api/flights/cached', () => {
 		['a fractional day', { ...search, firstDay: 0.5 }],
 		['days in the wrong order', { ...search, firstDay: 3, lastDay: 1 }],
 		['more than a week of days', { ...search, lastDay: CACHED_FLIGHTS_LIMITS.days }],
+		[
+			'more work than an ordinary search needs',
+			{ ...search, lastDay: 7, trips: Array(CACHED_FLIGHTS_LIMITS.trips).fill(search.trips[0]) }
+		],
+		['a very long body', JSON.stringify(search) + ' '.repeat(10_000)],
 		['an unsupported currency', { ...search, currency: 'BTC' }],
 		['an invalid maxStops', { ...search, maxStops: 3 }],
 		['maxStops as text', { ...search, maxStops: '1' }],

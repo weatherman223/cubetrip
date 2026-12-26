@@ -1,19 +1,14 @@
-import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
-import { getCacheEntry, listCacheKeys } from '$lib/server/cache';
-import type { FlightSearchResult } from '$lib/server/flights/types';
 import {
 	DEFAULT_CURRENCY,
-	FLIGHT_KEY_PREFIXES,
 	IATA_RE,
 	currencyKeySuffix,
-	emptyFlightResult,
-	flightCacheKeys,
 	googleFlightsUrl,
 	isAllowedMaxStops,
-	isSupportedCurrency
+	isSupportedCurrency,
+	readCachedAnswer
 } from '$lib/server/flights/route-cache';
-import { takeTurns } from '$lib/server/take-turns';
+import { createLane } from '$lib/server/take-turns';
 import { apiError } from '$lib/server/api-errors';
 import {
 	CACHED_FLIGHTS_LIMITS as LIMITS,
@@ -27,8 +22,12 @@ import { isDateRangeValid, isValidDate } from '$lib/utils/validation';
 
 /** A search covers at most 90 days, and the flight home can be the day after. */
 const MAX_SPAN_DAYS = 91;
-/** About 6MB of JSON. Anything past it is left out, and the client looks it up as usual. */
-const MAX_ANSWERS = 2000;
+/** The largest valid request is under 8KB. */
+const MAX_REQUEST_CHARS = 10_000;
+/** An ordinary answer is about 1MB. Anything past this is left out and looked up as usual. */
+const MAX_ANSWER_CHARS = 3_000_000;
+/** Ordinary requests take about 30ms each, so the last in line waits about 0.6s. */
+const MAX_IN_LINE = 20;
 
 const isList = (value: unknown, max: number): value is unknown[] =>
 	Array.isArray(value) && value.length > 0 && value.length <= max;
@@ -69,6 +68,10 @@ function findProblem(body: Partial<Record<keyof CachedFlightsRequest, unknown>> 
 		}
 		dates.push(trip.startDate, trip.returnDate);
 	}
+	const days = (lastDay as number) - (firstDay as number) + 1;
+	if (trips.length * origins.length * days > LIMITS.work) {
+		return `Too much for one request (trips x origins x days up to ${LIMITS.work})`;
+	}
 	dates.sort();
 	if (!isDateRangeValid(dates[0], dates[dates.length - 1], MAX_SPAN_DAYS)) {
 		return `Trips too far apart. Maximum span is ${MAX_SPAN_DAYS} days`;
@@ -76,96 +79,83 @@ function findProblem(body: Partial<Record<keyof CachedFlightsRequest, unknown>> 
 	return null;
 }
 
+function* listRoutes({ origins, firstDay, lastDay, trips }: CachedFlightsRequest) {
+	for (const { startDate, returnDate, airports } of trips) {
+		for (let day = firstDay; day <= lastDay; day++) {
+			const departDate = shiftDate(startDate, -day);
+			for (const origin of origins) {
+				for (const destination of airports) {
+					if (destination !== origin) yield { origin, destination, departDate, returnDate };
+				}
+			}
+		}
+	}
+}
+
+/**
+ * Collects the answers as JSON text, a route at a time, so that neither reading nor
+ * writing a large answer blocks other requests.
+ */
+function* answerAll(search: CachedFlightsRequest): Generator<void, string> {
+	const { currency = DEFAULT_CURRENCY, maxStops } = search;
+	const answers = new Map<string, string>();
+	let length = 0;
+	for (const { origin, destination, departDate, returnDate } of listRoutes(search)) {
+		yield;
+		const route = flightRouteKey(origin, destination, departDate, returnDate);
+		if (answers.has(route)) continue;
+
+		const cached = readCachedAnswer(route + currencyKeySuffix(currency), () => ({
+			fallbackUrl: googleFlightsUrl(
+				origin,
+				destination,
+				departDate,
+				returnDate,
+				currency,
+				maxStops
+			),
+			pricingMode: 'round-trip-total'
+		}));
+		if (!cached) continue;
+		const { status, body, expiresAt } = cached;
+		const text = JSON.stringify({
+			route,
+			status,
+			body,
+			expiresInMs: expiresAt - Date.now()
+		} satisfies CachedFlightsAnswer);
+		length += text.length;
+		if (length > MAX_ANSWER_CHARS) break;
+		answers.set(route, text);
+	}
+	return `{"answers":[${[...answers.values()].join(',')}]}`;
+}
+
+const lane = createLane();
+
 /**
  * POST /api/flights/cached
  * Answers many round-trip lookups at once, from the cache only: it never contacts
  * Google. Each answer is what /api/flights would return for that route right now.
  * Routes with nothing cached are left out, and the client asks /api/flights for them.
  * Request: CachedFlightsRequest. Response: { answers: CachedFlightsAnswer[] }
- * Errors: 400 (bad request body)
+ * Errors: 400 (bad request body), 429 (too many of these requests waiting)
  */
 export const POST: RequestHandler = async ({ request }) => {
-	const body = await request.json().catch(() => null);
-	const problem = findProblem(body);
-	if (problem) return apiError('INVALID_PARAMETER', problem, 400);
-	const { origins, firstDay, lastDay, trips, maxStops, currency } = body as CachedFlightsRequest;
-	const currencyCode = currency ?? DEFAULT_CURRENCY;
-	const currencySuffix = currencyKeySuffix(currencyCode);
-
-	const startDates = trips.map((t) => t.startDate).sort();
-	const firstDeparture = shiftDate(startDates[0], -lastDay);
-	const lastDeparture = shiftDate(startDates[startDates.length - 1], -firstDay);
-
-	// Most routes a search could ask about aren't cached. One index scan per airport
-	// pair finds those that are, instead of three failed reads per route and date.
-	const cachedRoutes = new Map<string, Set<string>>();
-	const listCachedRoutes = (origin: string, destination: string): Set<string> => {
-		const pair = `${origin}:${destination}`;
-		let routes = cachedRoutes.get(pair);
-		if (!routes) {
-			routes = new Set();
-			for (const prefix of Object.values(FLIGHT_KEY_PREFIXES)) {
-				// ';' sorts right after ':', so this takes in every return date on the last day.
-				const until = `${prefix}${pair}:${lastDeparture};`;
-				for (const key of listCacheKeys(`${prefix}${pair}:${firstDeparture}`, until)) {
-					routes.add(key.slice(prefix.length));
-				}
-			}
-			cachedRoutes.set(pair, routes);
-		}
-		return routes;
-	};
-
-	const answer = (
-		origin: string,
-		destination: string,
-		departDate: string,
-		returnDate: string
-	): CachedFlightsAnswer | null => {
-		const route = flightRouteKey(origin, destination, departDate, returnDate);
-		if (!listCachedRoutes(origin, destination).has(route + currencySuffix)) return null;
-		// Same order as /api/flights: flights, then known empty, then failed.
-		const keys = flightCacheKeys(route + currencySuffix);
-		const hit = getCacheEntry<FlightSearchResult>(keys.hit);
-		const empty = hit ? null : getCacheEntry<boolean>(keys.empty);
-		const entry = hit ?? empty ?? getCacheEntry<boolean>(keys.fail);
-		if (!entry) return null;
-
-		const expiresInMs = entry.expiresAt - Date.now();
-		const link = {
-			fallbackUrl: googleFlightsUrl(
-				origin,
-				destination,
-				departDate,
-				returnDate,
-				currencyCode,
-				maxStops
-			),
-			pricingMode: 'round-trip-total'
-		};
-		if (hit || empty) {
-			const result = hit?.value ?? emptyFlightResult();
-			return { route, status: 200, expiresInMs, body: { ...result, ...link } };
-		}
-		const error = { error: 'Flight data temporarily unavailable', code: 'SCRAPE_UNAVAILABLE' };
-		return { route, status: 503, expiresInMs, body: { ...error, ...link } };
-	};
-
-	const answers = new Map<string, CachedFlightsAnswer>();
-	const nextTurn = takeTurns();
-	for (const { startDate, returnDate, airports } of trips) {
-		for (let day = firstDay; day <= lastDay; day++) {
-			const departDate = shiftDate(startDate, -day);
-			for (const origin of origins) {
-				for (const destination of airports) {
-					if (destination === origin || answers.size >= MAX_ANSWERS) continue;
-					if (answers.has(flightRouteKey(origin, destination, departDate, returnDate))) continue;
-					const found = answer(origin, destination, departDate, returnDate);
-					if (found) answers.set(found.route, found);
-				}
-			}
-		}
-		await nextTurn();
+	let search: unknown = null;
+	try {
+		const text = await request.text();
+		if (text.length <= MAX_REQUEST_CHARS) search = JSON.parse(text);
+	} catch {
+		// Reported as invalid below.
 	}
-	return json({ answers: [...answers.values()] });
+	const problem = findProblem(search as CachedFlightsRequest | null);
+	if (problem) return apiError('INVALID_PARAMETER', problem, 400);
+	if (lane.length > MAX_IN_LINE) {
+		return apiError('QUEUE_FULL', 'Too many requests for cached flights', 429, undefined, {
+			'Retry-After': '1'
+		});
+	}
+	const text = await lane.run(answerAll(search as CachedFlightsRequest));
+	return new Response(text, { headers: { 'Content-Type': 'application/json' } });
 };

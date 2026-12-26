@@ -11,3 +11,12 @@ export const TTL = {
 	WCIF_FAILURE: 60 * 1000,
 	FLIGHT_FAILURE: 5 * 60 * 1000
 };
+
+/**
+ * How long past its TTL an answer can still be shown while the browser asks again
+ * (`?stale=1`). Fares are left out on purpose: they are never shown past their TTL.
+ */
+export const MAX_STALE = {
+	// Up to 24 hours old.
+	WCIF: 24 * 60 * 60 * 1000 - TTL.WCIF
+};

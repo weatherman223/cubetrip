@@ -229,7 +229,11 @@
 
 	const isCancelled = $derived(competition?.cancelled_at !== null);
 	const statusConfig = $derived(
-		getStatusTailwind(competition?.wcif?.registrationStatus, isCancelled)
+		getStatusTailwind(
+			competition?.wcif?.registrationStatus,
+			isCancelled,
+			competition?.wcif?.staleFrom
+		)
 	);
 	const competitorLimit = $derived(
 		competition ? (competition.wcif?.competitorLimit ?? competition.competitor_limit) : null

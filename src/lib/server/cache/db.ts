@@ -2,6 +2,7 @@ import Database from 'better-sqlite3';
 import { resolve, dirname } from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { logger } from '$lib/server/logger';
+import { MAX_STALE } from './constants';
 
 const DB_PATH = process.env.DB_PATH ?? resolve('data', 'cache.db');
 const DB_DIR = dirname(DB_PATH);
@@ -73,22 +74,39 @@ const stmtSet = db.prepare(
 	'INSERT OR REPLACE INTO cache (key, value, expires_at, version) VALUES (?, ?, ?, ?)'
 );
 const stmtDeleteByKey = db.prepare('DELETE FROM cache WHERE key = ?');
-const stmtClean = db.prepare('DELETE FROM cache WHERE expires_at < ?');
+// Expired answers that can still be shown (see MAX_STALE) stay until they are too old.
+const stmtClean = db.prepare(`
+	DELETE FROM cache WHERE expires_at < @now AND expires_at < @now - CASE
+		WHEN key GLOB 'wcif:*' AND key NOT GLOB 'wcif:fail:*' THEN ${MAX_STALE.WCIF}
+		ELSE 0
+	END
+`);
 
-export function getCache<T>(key: string): T | null {
+export interface CacheEntry<T> {
+	value: T;
+	/** Epoch milliseconds; still valid at exactly this time. */
+	expiresAt: number;
+}
+
+/** Like getCache, but also returns entries that expired up to `maxStaleMs` ago. */
+export function getCacheEntry<T>(key: string, maxStaleMs = 0): CacheEntry<T> | null {
 	const row = stmtGet.get(key) as
 		| { value: string; expires_at: number; version: number }
 		| undefined;
 	if (!row) return null;
-	if (Date.now() > row.expires_at) return null;
+	if (Date.now() > row.expires_at + maxStaleMs) return null;
 	if (row.version !== CACHE_SCHEMA_VERSION) return null; // stale schema → treat as miss
 	try {
-		return JSON.parse(row.value) as T;
+		return { value: JSON.parse(row.value) as T, expiresAt: row.expires_at };
 	} catch {
 		logger.warn({ key }, 'corrupted cache entry, deleting');
 		stmtDeleteByKey.run(key);
 		return null;
 	}
+}
+
+export function getCache<T>(key: string): T | null {
+	return getCacheEntry<T>(key)?.value ?? null;
 }
 
 export function setCache<T>(key: string, value: T, ttlMs: number): void {
@@ -100,6 +118,6 @@ export function deleteCache(key: string): void {
 }
 
 export function cleanExpired(): void {
-	stmtClean.run(Date.now());
+	stmtClean.run({ now: Date.now() });
 	db.pragma('incremental_vacuum(100)');
 }

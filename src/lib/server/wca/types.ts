@@ -119,6 +119,8 @@ export interface EnrichedWCIF {
 	baseEntryFee?: number | null;
 	currencyCode?: string | null;
 	eventSchedules?: Record<string, EventScheduleWindow>;
+	/** When these details were read. Only set if they have expired and need checking again. */
+	staleFrom?: string;
 }
 
 /** WCA competition enriched with WCIF data. wcif is null if WCIF fetch failed. */

@@ -203,6 +203,13 @@ describe('shouldChooseAgain', () => {
 			chosen(),
 			clock,
 			nothing
+		],
+		[
+			'closed since its details were read',
+			{ ...comp(), registrationAnswer: { status: 'closed' as const, fetchedAt: Date.now() } },
+			chosen(),
+			clock,
+			nothing
 		]
 	])('leaves a competition alone that %s', (_, c, data, schedule, flags) => {
 		expect(shouldChooseAgain(c, data, schedule, { ...nothing, ...flags })).toBe(false);

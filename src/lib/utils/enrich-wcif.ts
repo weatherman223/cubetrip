@@ -3,6 +3,7 @@ import type {
 	WCIFActivity,
 	EnrichedWCIF,
 	EnrichedCompetition,
+	RegistrationAnswer,
 	RegistrationStatus,
 	EventScheduleRound,
 	EventScheduleWindow
@@ -85,24 +86,51 @@ export function computeRegistrationStatus(
 	return byDate;
 }
 
+// WCA keeps its answers this long, so one can be that old when we get it.
+const WCA_ANSWER_MAX_AGE_MS = 5 * 60 * 1000;
+
+function isNewerThan(wcif: EnrichedWCIF, answer: RegistrationAnswer): boolean {
+	// WCA's "full" includes paid registrations that aren't accepted yet, which the details
+	// don't count. So their "open" only overrules it once they are newer beyond doubt.
+	const notCounted = answer.status === 'waitlist' && wcif.registrationStatus === 'open';
+	const newerFrom = answer.fetchedAt + (notCounted ? WCA_ANSWER_MAX_AGE_MS : 0);
+	return (wcif.fetchedAt ?? 0) > newerFrom;
+}
+
 /**
- * A competition's status from its details, or from the dates in WCA's list until they load.
- * The list can't tell open from full, so that is `open-unchecked`. It also leaves out
- * on-the-spot registration, so a `closed` competition can still become `on-the-spot`.
+ * A competition's status from everything known about it. The newest answer from WCA counts:
+ * its details (`wcif`) or its status alone (`registrationAnswer`).
+ *
+ * Until either loads, the dates in WCA's list decide. The list can't tell open from full, so
+ * that is `open-unchecked`. Only details mention on-the-spot registration, so a `closed`
+ * competition can still become `on-the-spot`.
  */
 export function getRegistrationStatus(
 	comp: Pick<
 		EnrichedCompetition,
-		'wcif' | 'cancelled_at' | 'registration_open' | 'registration_close'
+		'wcif' | 'registrationAnswer' | 'cancelled_at' | 'registration_open' | 'registration_close'
 	>
 ): RegistrationStatus | 'open-unchecked' {
-	if (comp.wcif) return comp.wcif.registrationStatus;
+	const { wcif, registrationAnswer } = comp;
+	// WCA's answer leaves out cancellations.
+	const answer = comp.cancelled_at === null ? registrationAnswer : undefined;
+	if (wcif && (!answer || isNewerThan(wcif, answer))) return wcif.registrationStatus;
+
 	const byDate = statusFromDates(
 		comp.cancelled_at,
 		comp.registration_open,
 		comp.registration_close
 	);
-	return byDate === 'open' ? 'open-unchecked' : byDate;
+	const fromList = byDate === 'open' ? 'open-unchecked' : byDate;
+	if (!answer) return fromList;
+
+	// Registration may have opened or closed since WCA worked this out.
+	const endsAt = Date.parse(
+		answer.status === 'not-open-yet' ? comp.registration_open : comp.registration_close
+	);
+	const ended = endsAt < Date.now() && endsAt > answer.fetchedAt - WCA_ANSWER_MAX_AGE_MS;
+	const status = ended ? fromList : answer.status;
+	return status === 'closed' && wcif?.onTheSpotRegistration ? 'on-the-spot' : status;
 }
 
 interface RoundAccumulator {
@@ -216,7 +244,8 @@ export function enrichWCIF(cancelledAt: string | null, wcif: WCIFPublicData): En
 		venueTimezone: wcif.schedule.venues[0]?.timezone ?? null,
 		baseEntryFee: wcif.registrationInfo?.baseEntryFee ?? null,
 		currencyCode: wcif.registrationInfo?.currencyCode ?? null,
-		eventSchedules: computeEventSchedules(wcif)
+		eventSchedules: computeEventSchedules(wcif),
+		fetchedAt: wcif.fetchedAt
 	};
 }
 

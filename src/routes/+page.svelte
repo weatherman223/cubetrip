@@ -1,9 +1,9 @@
 <script lang="ts">
-	import type { EnrichedCompetition } from '$lib/server/wca/types';
+	import type { EnrichedCompetition, RegistrationAnswer } from '$lib/server/wca/types';
 	import type { FlightResult } from '$lib/server/flights/types';
 	import type { CompFlightData, FailedAirportProbe } from '$lib/types';
 	import { retryUnknownComps } from '$lib/utils/wcif-retry';
-	import { connection } from '$lib/utils/connection.svelte';
+	import { connection, untilAnswered } from '$lib/utils/connection.svelte';
 	import {
 		searchFlightsForComp,
 		retryFailedAirportsForComp,
@@ -134,6 +134,7 @@
 	// Shown on a card until its full search ends. Kept out of `flights` so that nothing
 	// else (filters, sorting, the map, the drawer, saved trips) takes one for a result.
 	let firstPrices = new SvelteMap<string, FlightResult>();
+	let statusesPending = false;
 	let flightDayProgress = new SvelteMap<string, { daysCompleted: number; totalDays: number }>();
 	let flightsLoading = $state(false);
 	// Rolling buffer of route-level search events for the live FlightSearchFeed.
@@ -539,6 +540,7 @@
 					// controller stays until expired details have been checked too.
 					detailsPending: (c) =>
 						retryKey !== wcifKey || (c.wcif ? wcifAbortController !== null : wcifRetriesInFlight),
+					statusesPending: () => statusesPending,
 					isWanted: (c) => flightScope.has(c.id),
 					getRank: () => untrack(() => fareRank),
 					onFirstPrice: (compId, fare) => {
@@ -685,7 +687,7 @@
 		let result: typeof competitions = locationFilteredCompetitions;
 
 		if (prefs.hideWaitlist) {
-			result = result.filter((c) => c.wcif?.registrationStatus !== 'waitlist');
+			result = result.filter((c) => getRegistrationStatus(c) !== 'waitlist');
 		}
 
 		if (selectedEvents.size > 0) {
@@ -765,7 +767,7 @@
 		locationFilteredCompetitions.filter((c) => getRegistrationStatus(c) === 'closed').length
 	);
 	const waitlistCount = $derived(
-		locationFilteredCompetitions.filter((c) => c.wcif?.registrationStatus === 'waitlist').length
+		locationFilteredCompetitions.filter((c) => getRegistrationStatus(c) === 'waitlist').length
 	);
 
 	// Filter-aware empty-state copy: when the search DID find competitions but
@@ -891,6 +893,16 @@
 			: `Flight fares about ${quartile * 25}% loaded`;
 	});
 
+	/** If this fails, cards go by the list's dates until their details load. */
+	async function fetchStatuses(range: string): Promise<Record<string, RegistrationAnswer>> {
+		try {
+			const res = await untilAnswered(() => fetch(`/api/competitions/status?${range}`));
+			return res.ok ? (await res.json()).statuses : {};
+		} catch {
+			return {};
+		}
+	}
+
 	async function searchCompetitions(start: string, end: string) {
 		// Client-side date range validation (server also enforces 90 days)
 		const diffDays =
@@ -936,7 +948,11 @@
 		retryKey = '';
 		wcifRetriesInFlight = false;
 		try {
-			const res = await fetch(`/api/competitions?start=${start}&end=${end}`);
+			const range = `start=${start}&end=${end}`;
+			const list = fetch(`/api/competitions?${range}`);
+			// Sent along with the list, and never holds it up.
+			const statuses = fetchStatuses(range);
+			const res = await list;
 			if (!res.ok) {
 				let msg = `Request failed (${res.status})`;
 				try {
@@ -949,7 +965,13 @@
 			}
 			const body = await res.json();
 			competitions = body.competitions;
-			searchGeneration++;
+			const generation = ++searchGeneration;
+			statusesPending = true;
+			void statuses.then((answers) => {
+				if (generation !== searchGeneration) return;
+				statusesPending = false;
+				for (const comp of competitions) comp.registrationAnswer = answers[comp.id];
+			});
 			dataFetchedAt = body.fetchedAt ?? new Date().toISOString();
 			startDate = start;
 			endDate = end;

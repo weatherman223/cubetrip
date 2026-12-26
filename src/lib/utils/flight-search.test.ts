@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { CompFlightData } from '$lib/types';
 import type { FlightResult } from '$lib/server/flights/types';
-import { makeEnrichedCompetition, makeFlightResult } from '$lib/test-utils/fixtures';
+import { makeEnrichedCompetition, makeFlightResult, makeWCIF } from '$lib/test-utils/fixtures';
+import { enrichWCIF } from './enrich-wcif';
 
 // Nothing is cached unless a test says so. See cached-search.test.ts for the rest.
 const nothingCached = async (_url: string): Promise<Response> => {
@@ -2516,6 +2517,36 @@ describe('fetchFlightsForCompetitions', () => {
 		expect(result.has('ClosedComp')).toBe(false);
 	});
 
+	it('skipClosed goes by a newer answer from WCA, but only once details have loaded', async () => {
+		const flight = makeFlightResult({ origin: 'DEN', destination: 'LAX', price: 199 });
+		global.fetch = vi.fn().mockResolvedValue(makeFetchResponse([flight]));
+
+		const comp = (id: string, hasDetails: boolean) => ({
+			...makeEnrichedCompetition({
+				id,
+				latitude_degrees: 34,
+				longitude_degrees: -118,
+				wcif: hasDetails ? { ...enrichWCIF(null, makeWCIF()), registrationStatus: 'open' } : null
+			}),
+			registrationAnswer: { status: 'closed' as const, fetchedAt: Date.now() }
+		});
+		// Without details, it might still take on-the-spot entries
+		const comps = [comp('Closed', true), comp('Unsure', false)];
+
+		const result = await fetchFlightsForCompetitions(
+			comps,
+			['DEN'],
+			new Map(comps.map((c) => [c.id, 2000])),
+			500,
+			vi.fn(),
+			1,
+			undefined,
+			true
+		);
+
+		expect([...result.keys()]).toEqual(['Unsure']);
+	});
+
 	it('status-unknown comps (wcif=null) are NOT treated as closed', async () => {
 		const flight = makeFlightResult({ origin: 'DEN', destination: 'LAX', price: 199 });
 		global.fetch = vi.fn().mockResolvedValue(makeFetchResponse([flight]));
@@ -2714,11 +2745,13 @@ describe('fetchFlightsForCompetitions', () => {
 			{
 				skipClosed = false,
 				signal,
-				getRank
+				getRank,
+				statusesPending
 			}: {
 				skipClosed?: boolean;
 				signal?: AbortSignal;
 				getRank?: () => ReadonlyMap<string, number>;
+				statusesPending?: () => boolean;
 			} = {}
 		) {
 			const started: Array<{ id: string; hadDetails: boolean }> = [];
@@ -2738,7 +2771,7 @@ describe('fetchFlightsForCompetitions', () => {
 					started.push({ id: compId, hadDetails });
 				},
 				signal,
-				{ detailsPending: pending, getRank }
+				{ detailsPending: pending, getRank, statusesPending }
 			);
 			return { started, promise };
 		}
@@ -2821,6 +2854,29 @@ describe('fetchFlightsForCompetitions', () => {
 			pending = false;
 			await vi.advanceTimersByTimeAsync(1000);
 			expect([...(await promise).keys()]).toEqual(['Reopened']);
+		});
+
+		it('skips no comp as closed while newer statuses are on their way', async () => {
+			let pending = true;
+			const [reopened, stillClosed] = ['Reopened', 'Closed'].map((id) =>
+				comp(id, details('closed'))
+			);
+			const { started, promise } = run(
+				[reopened, stillClosed, comp('A', details('open'))],
+				() => false,
+				{
+					skipClosed: true,
+					statusesPending: () => pending
+				}
+			);
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(started.map((s) => s.id)).toEqual(['A']);
+
+			reopened.registration_close = '2025-08-10T00:00:00.000Z';
+			reopened.registrationAnswer = { status: 'open', fetchedAt: Date.now() };
+			pending = false;
+			await vi.advanceTimersByTimeAsync(1000);
+			expect([...(await promise).keys()]).toEqual(['A', 'Reopened']);
 		});
 
 		it('abort ends the wait immediately', async () => {

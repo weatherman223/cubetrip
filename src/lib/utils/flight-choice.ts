@@ -1,5 +1,6 @@
 import type { EnrichedCompetition } from '$lib/server/wca/types';
 import type { CompFlightData } from '$lib/types';
+import { getRegistrationStatus } from './enrich-wcif';
 import { computeTargetReturnDate, isFlightLate } from './flight-search';
 
 /** What a flight choice depends on besides the fares: the picked events, buffers and so on. */
@@ -50,7 +51,7 @@ export function shouldChooseAgain(
 	{ isEdited, isDriveable, skipClosed }: Record<'isEdited' | 'isDriveable' | 'skipClosed', boolean>
 ): boolean {
 	if (!data || isEdited || isDriveable) return false;
-	if (skipClosed && comp.wcif?.registrationStatus === 'closed') return false;
+	if (skipClosed && getRegistrationStatus(comp) === 'closed') return false;
 	return isChoiceOutdated(data, comp, schedule);
 }
 

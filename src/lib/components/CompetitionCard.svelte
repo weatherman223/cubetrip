@@ -101,7 +101,11 @@
 	}
 
 	const statusConfig = $derived(
-		getStatusTailwind(getRegistrationStatus(competition), isCancelled, competition.wcif?.staleFrom)
+		getStatusTailwind(
+			getRegistrationStatus(competition),
+			isCancelled,
+			competition.registrationAnswer ? undefined : competition.wcif?.staleFrom
+		)
 	);
 
 	const competitorLimit = $derived(

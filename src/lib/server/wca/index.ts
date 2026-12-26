@@ -1,1 +1,1 @@
-export { fetchCompetitions, fetchWCIF, WCAApiError } from './client';
+export { fetchCompetitions, fetchRegistrationStatuses, fetchWCIF, WCAApiError } from './client';

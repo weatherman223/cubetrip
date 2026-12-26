@@ -155,6 +155,8 @@ export interface FlightSearchOptions {
 	 * closed: it may have reopened.
 	 */
 	detailsPending?: (comp: EnrichedCompetition) => boolean;
+	/** True while WCA's newest statuses are on their way: one that looks closed may have reopened. */
+	statusesPending?: () => boolean;
 	/** Wait for a lost connection to come back instead of failing. */
 	patient?: boolean;
 	/** Current screen order, read at every pick so fares load from the top card down. */
@@ -1570,7 +1572,8 @@ export async function fetchFlightsForCompetitions(
 	// When skipClosed is on, deferred is dropped entirely.
 	// Details can still be arriving while this runs, so status is checked when a
 	// comp is picked, not up front.
-	const isClosed = (c: EnrichedCompetition) => c.wcif?.registrationStatus === 'closed';
+	const isClosed = (c: EnrichedCompetition) =>
+		c.wcif !== null && getRegistrationStatus(c) === 'closed';
 	const priority = [...nonDriveable];
 	const deferred: EnrichedCompetition[] = [];
 
@@ -1738,7 +1741,8 @@ export async function fetchFlightsForCompetitions(
 			}
 			if (hasAnother) continue; // to try the cache first
 			const rank = options?.getRank?.();
-			const canSearch = (c: EnrichedCompetition) => isWanted(c) && isDue(c);
+			const canSearch = (c: EnrichedCompetition) =>
+				isWanted(c) && isDue(c) && !(options?.statusesPending?.() && isClosed(c));
 			let idx = findTopOnScreen(bucket, rank, (c) => isReady(c) && canSearch(c));
 			if (idx === -1) {
 				idx = findTopOnScreen(bucket, rank, (c) => !options?.detailsPending?.(c) && canSearch(c));

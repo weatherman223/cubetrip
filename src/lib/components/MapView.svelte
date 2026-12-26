@@ -290,7 +290,7 @@
 		const { label: statusLabel, deep: badgeColor } = getStatusHex(
 			getRegistrationStatus(comp),
 			comp.cancelled_at !== null,
-			comp.wcif?.staleFrom
+			comp.registrationAnswer ? undefined : comp.wcif?.staleFrom
 		);
 		const safeUrl = safeHttpsUrl(comp.url);
 		const actionButtons = buildActionButtonsHtml(comp, false);
@@ -321,7 +321,7 @@
 				const { label: statusLabel, deep: badgeColor } = getStatusHex(
 					getRegistrationStatus(comp),
 					comp.cancelled_at !== null,
-					comp.wcif?.staleFrom
+					comp.registrationAnswer ? undefined : comp.wcif?.staleFrom
 				);
 				const safeUrl = safeHttpsUrl(comp.url);
 				const actionButtons = buildActionButtonsHtml(comp, true);
@@ -547,7 +547,7 @@
 			const dist = distances.get(comp.id) ?? null;
 			const isDriveable = dist !== null && dist <= driveableRadius;
 			const hasFlight = !!flights.get(comp.id)?.primary;
-			const regStatus = comp.wcif?.registrationStatus;
+			const regStatus = getRegistrationStatus(comp);
 			const isCancelled = comp.cancelled_at !== null;
 			const isOpen = !isCancelled && (regStatus === 'open' || regStatus === 'on-the-spot');
 			const hasWaitlist = !isCancelled && regStatus === 'waitlist';

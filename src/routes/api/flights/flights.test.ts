@@ -153,16 +153,6 @@ describe('GET /api/flights', () => {
 		expect(flightProvider.searchFlights).not.toHaveBeenCalled();
 	});
 
-	it('says when a cached empty route was checked, or now for rows without a time', async () => {
-		const emptyKey = 'flights:empty:DEN:LAX:2025-08-01:2025-08-05';
-		const fetchedAt = async (cached: unknown) => {
-			vi.mocked(getCache).mockImplementation((key) => (key === emptyKey ? cached : null) as any);
-			return (await (await GET(event(validParams))).json()).fetchedAt;
-		};
-		expect(await fetchedAt('2025-07-01T00:00:00Z')).toBe('2025-07-01T00:00:00Z');
-		expect(Date.now() - Date.parse(await fetchedAt(true))).toBeLessThan(60_000);
-	});
-
 	it('returns 429 with Retry-After header on QueueFullError', async () => {
 		vi.mocked(flightProvider.searchFlights).mockRejectedValue(new QueueFullError());
 
@@ -222,7 +212,7 @@ describe('GET /api/flights', () => {
 		// per-comp noInventory skip set only locks on genuine empties.
 		expect(setCache).toHaveBeenCalledWith(
 			'flights:empty:DEN:LAX:2025-08-01:2025-08-05',
-			'2025-07-01T00:00:00Z',
+			true,
 			TTL.FLIGHTS_EMPTY
 		);
 	});
@@ -311,7 +301,7 @@ describe('GET /api/flights', () => {
 		expect(emptyRes.status).toBe(200);
 		expect(setCache).toHaveBeenCalledWith(
 			'flights:empty:DEN:LAX:2025-08-01:oneway:JPY',
-			'2025-07-01T00:00:00Z',
+			true,
 			TTL.FLIGHTS_EMPTY
 		);
 

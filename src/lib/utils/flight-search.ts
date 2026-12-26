@@ -118,6 +118,11 @@ export interface FlightSearchOptions {
 	allowSameDayArrival?: boolean;
 	allowSameDayReturn?: boolean;
 	arrivalBufferMinutes?: number;
+	/**
+	 * Whether a competition that was already searched gets another turn, because a new search
+	 * could choose other flights by now, e.g. after a filter change.
+	 */
+	shouldChooseAgain?: (comp: EnrichedCompetition, earlier: CompFlightData) => boolean;
 	departureBufferMinutes?: number;
 	getCompOptions?: (comp: EnrichedCompetition) => {
 		activeEvents?: string[];
@@ -438,7 +443,10 @@ const TOP_CARDS = 10;
 const MAX_FIRST_PRICES_BELOW_TOP = 3;
 /** Stop asking for first prices after this many lookups in a row failed or found no flights. */
 const MAX_FIRST_PRICE_MISSES = 5;
-/** The same until the first one works, because failed lookups slow down the server's whole line. */
+/**
+ * The same until the first one works, because failed lookups slow down the server's whole
+ * line. 0 turns first prices off.
+ */
 const MAX_FIRST_PRICE_MISSES_AT_START = 3;
 /** How long full searches wait at the start to see if first prices work. */
 const FIRST_PRICE_HEAD_START_MS = 3000;
@@ -673,7 +681,8 @@ export async function searchFlightsForComp(
 		noInventory: skipCache ? undefined : new Set<string>()
 	}));
 
-	const withoutDetails = comp.wcif === null ? { withoutDetails: true as const } : {};
+	// Details can arrive meanwhile. This is what the search started with.
+	const { start_date, wcif } = comp;
 	const allResults: OriginDayResult[] = [];
 	const allFailedProbes: FailedAirportProbe[] = [];
 	let globalFallbackUrl: string | null = null;
@@ -795,7 +804,7 @@ export async function searchFlightsForComp(
 			cheaperFromAlt: null,
 			fallbackUrl: globalFallbackUrl,
 			...(failedAirports.length > 0 ? { failedAirports } : {}),
-			...withoutDetails,
+			decidingArrivals: {},
 			itineraries: [],
 			returnDateUsed: returnDate,
 			currency
@@ -907,11 +916,37 @@ export async function searchFlightsForComp(
 		fallbackUrl: chosen.primary.fallbackUrl ?? globalFallbackUrl,
 		nearestAirportIata: chosen.nearestAirportIata,
 		...(failedAirports.length > 0 ? { failedAirports } : {}),
-		...withoutDetails,
+		decidingArrivals: findDecidingArrivals(allResults, (arrivalTime) =>
+			isFlightLate({ arrivalTime }, { start_date, wcif }, undefined, lateOptions)
+		),
 		itineraries,
 		returnDateUsed: returnDate,
 		currency
 	};
+}
+
+/**
+ * The two arrivals either side of the cut-off for being late. While both stay on their side,
+ * the choice stays the same. On each route and day the cheapest flight in time is picked, so
+ * a flight doesn't matter here if a cheaper one lands as early.
+ */
+function findDecidingArrivals(
+	results: OriginDayResult[],
+	isLate: (arrivalTime: string) => boolean
+): NonNullable<CompFlightData['decidingArrivals']> {
+	const earliestOnRoute = new Map<string, string>();
+	const arrivals: string[] = [];
+	for (const { flight, daysBefore } of results.flatMap((r) => r.itineraries)) {
+		const route = `${daysBefore}|${flight.origin}|${flight.destination}`;
+		const { arrivalTime } = flight;
+		if (!arrivalTime || arrivalTime >= (earliestOnRoute.get(route) ?? '~')) continue;
+		earliestOnRoute.set(route, arrivalTime);
+		arrivals.push(arrivalTime);
+	}
+	arrivals.sort();
+	const firstLate = arrivals.findIndex(isLate);
+	if (firstLate === -1) return { inTime: arrivals.at(-1) };
+	return { inTime: arrivals[firstLate - 1], late: arrivals[firstLate] };
 }
 
 interface FirstPrice {
@@ -1473,9 +1508,8 @@ export async function fetchFlightsForCompetitions(
 	const retryAt = new Map<string, number>();
 	const isDue = (c: EnrichedCompetition) => (retryAt.get(c.id) ?? 0) <= Date.now();
 
-	// Details only load for competitions the event filter shows, so hidden ones are searched
-	// without. If the filter changes and their details arrive after all, they get another turn.
-	const searchedAgain = new Set<string>();
+	// Results that another turn is under way for, or was. Its own result can get one too.
+	const superseded = new WeakSet<CompFlightData>();
 
 	// First prices: one lookup per competition, so a card can show a price long before all
 	// its lookups are done. The full search doesn't depend on them in any way.
@@ -1545,9 +1579,10 @@ export async function fetchFlightsForCompetitions(
 				continue;
 			}
 			for (const c of nonDriveable) {
-				if (!c.wcif || !newFlights.get(c.id)?.withoutDetails) continue;
-				if (searchedAgain.has(c.id) || bucket.includes(c)) continue;
-				searchedAgain.add(c.id);
+				const earlier = newFlights.get(c.id);
+				if (!earlier || superseded.has(earlier) || bucket.includes(c)) continue;
+				if (!options?.shouldChooseAgain?.(c, earlier)) continue;
+				superseded.add(earlier);
 				awaitingFirstPrice.delete(c.id); // its card shows the earlier fare meanwhile
 				bucket.push(c);
 			}

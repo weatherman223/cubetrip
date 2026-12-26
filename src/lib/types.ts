@@ -37,6 +37,8 @@ export interface CompFlightData {
 	/** Routes that errored during search (so user can manually refresh) */
 	failedAirports?: FailedAirportProbe[];
 	itineraries?: AirportFlight[];
+	/** Of all fares found: the latest arrival that counted as in time, and the earliest as late */
+	decidingArrivals?: { inTime?: string; late?: string };
 	returnDateUsed?: string;
 	returnItineraries?: FlightResult[];
 	returnRoute?: { origin: string; destination: string } | null;

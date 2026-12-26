@@ -12,6 +12,8 @@ import { logger } from '$lib/server/logger';
 import { apiError } from '$lib/server/api-errors';
 
 const IATA_RE = /^[A-Z]{3}$/;
+/** Up to 7 airports per side, for a combined round-trip search. */
+const IATA_LIST_RE = /^[A-Z]{3}(,[A-Z]{3}){0,6}$/;
 const SUPPORTED_CURRENCIES = new Set(['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY']);
 const ALLOWED_MAX_STOPS = new Set(['0', '1', '2']);
 
@@ -27,6 +29,9 @@ const ALLOWED_MAX_STOPS = new Set(['0', '1', '2']);
  * When both `outboundDepartDate` and `outboundSegments` are passed for a return leg
  * (without `returnDate`), scrapes Google Flights as a paired round-trip so returned
  * flights carry exact round-trip total prices and direct booking URLs.
+ * `origin` and `destination` can each list several airports (LGA,JFK) in a round trip. That
+ * combined search is cached under the whole list, so it never answers for a single route:
+ * Google leaves airports off a combined page even when they have flights.
  * Concurrent requests for the same route are coalesced into a single upstream fetch.
  * Response: { flights: FlightResult[], fetchedAt: string, fallbackUrl: string, roundTripFallbackUrl?: string, pricingMode: 'round-trip-total' | 'one-way' }
  * Errors: 400 (bad params), 429 (queue full), 503 (scrape failure)
@@ -41,10 +46,11 @@ export const GET: RequestHandler = async ({ url }) => {
 	const currencyParam = url.searchParams.get('currency');
 	const maxStopsParam = url.searchParams.get('maxStops');
 
-	if (!origin || !IATA_RE.test(origin)) {
+	const airportsRe = returnDateParam !== null ? IATA_LIST_RE : IATA_RE;
+	if (!origin || !airportsRe.test(origin)) {
 		return apiError('INVALID_PARAMETER', 'Invalid or missing origin IATA code', 400);
 	}
-	if (!destination || !IATA_RE.test(destination)) {
+	if (!destination || !airportsRe.test(destination)) {
 		return apiError('INVALID_PARAMETER', 'Invalid or missing destination IATA code', 400);
 	}
 	if (!departDate || !isValidDate(departDate)) {

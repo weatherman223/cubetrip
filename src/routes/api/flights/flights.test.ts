@@ -217,6 +217,60 @@ describe('GET /api/flights', () => {
 		);
 	});
 
+	it('caches a combined search under its whole list, never under a single route', async () => {
+		const params = { ...validParams, origin: 'DEN,COS', destination: 'LAX,SNA' };
+		const answer = { flights: [], fetchedAt: '2025-07-01T00:00:00Z' };
+		vi.mocked(flightProvider.searchFlights).mockResolvedValueOnce(answer);
+		expect((await GET(event(params))).status).toBe(200);
+		vi.mocked(flightProvider.searchFlights).mockRejectedValueOnce(new Error('held'));
+		expect((await GET(event(params))).status).toBe(503);
+
+		const suffix = 'DEN,COS:LAX,SNA:2025-08-01:2025-08-05';
+		expect(vi.mocked(setCache).mock.calls.map(([key]) => key)).toEqual([
+			`flights:empty:${suffix}`,
+			`flights:fail:${suffix}`
+		]);
+	});
+
+	it.each([
+		['a wrong fare', { flights: [{ origin: 'DEN', destination: 'LAX', price: 1 }] }],
+		['no flights', { flights: [] }],
+		['a refusal', new Error('held')]
+	])('never lets %s on a combined page answer for one route', async (_, page) => {
+		const cache = new Map<string, unknown>();
+		vi.mocked(getCache).mockImplementation((key) => (cache.get(key) ?? null) as never);
+		vi.mocked(setCache).mockImplementation((key, value) => void cache.set(key, value));
+		vi.mocked(deleteCache).mockImplementation((key) => void cache.delete(key));
+		const own = { flights: [{ origin: 'DEN', destination: 'LAX', price: 300 }] };
+		vi.mocked(flightProvider.searchFlights).mockImplementation(async (_, destination) => {
+			if (!destination.includes(',')) return own as never;
+			if (page instanceof Error) throw page;
+			return page as never;
+		});
+		const combined = { ...validParams, destination: 'LAX,SNA' };
+
+		await GET(event(combined));
+		expect((await (await GET(event(validParams))).json()).flights).toEqual(own.flights);
+		await GET(event(combined));
+		expect((await (await GET(event(validParams))).json()).flights).toEqual(own.flights);
+		// Each was looked up once and then came from its own entry.
+		expect(flightProvider.searchFlights).toHaveBeenCalledTimes(2);
+	});
+
+	it('accepts several airports only in a round trip, up to 7 per side', async () => {
+		const list = 'LAX,SNA,BUR,LGB,ONT,PSP,SAN,SFO';
+		const { returnDate, ...oneWay } = validParams;
+		expect(returnDate).toBeDefined();
+		for (const params of [
+			{ ...oneWay, destination: 'LAX,SNA' },
+			{ ...validParams, destination: list },
+			{ ...validParams, destination: 'LAX,' }
+		]) {
+			expect((await GET(event(params))).status).toBe(400);
+		}
+		expect(flightProvider.searchFlights).not.toHaveBeenCalled();
+	});
+
 	it('always includes fallbackUrl in response body', async () => {
 		const result = {
 			flights: [{ price: 99, airline: 'Frontier' }],

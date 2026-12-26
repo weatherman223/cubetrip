@@ -82,6 +82,20 @@
 		onOpenDrawer?: (compId: string) => void;
 		filteredFlights?: Map<string, FilteredCompFlightSelection>;
 	} = $props();
+
+	// Drawing every card of a long search at once freezes the page, on a phone for half a
+	// second. So the first screen comes first and the rest follows in steps.
+	const STEP = 8;
+	let drawnCount = $state(STEP);
+	const total = $derived(competitions.length);
+	$effect(() => {
+		if (loading) {
+			drawnCount = STEP;
+		} else if (drawnCount < total) {
+			const nextStep = setTimeout(() => (drawnCount += STEP));
+			return () => clearTimeout(nextStep);
+		}
+	});
 </script>
 
 {#if loading}
@@ -92,7 +106,7 @@
 	<StatusMessage variant="empty" message={emptyMessage ?? undefined} />
 {:else}
 	<div class="flex flex-col gap-4">
-		{#each competitions as competition (competition.id)}
+		{#each competitions.slice(0, drawnCount) as competition (competition.id)}
 			{@const dist = distances.get(competition.id) ?? null}
 			{@const flightData = flights.get(competition.id)}
 			{@const filtered = filteredFlights.get(competition.id)}

@@ -111,27 +111,30 @@ describe('cache db', () => {
 		expect(getCache<string>(`${prefix}:long`)).toBe('long-lived');
 	});
 
-	it('cleanExpired keeps expired details while they can still be shown, but never a fare', () => {
+	it('cleanExpired keeps expired answers that can still be shown, but never a fare', () => {
 		const HOUR = 60 * 60 * 1000;
 		const fare = 'flights:DEN:LAX:db-test';
+		const empty = 'flights:empty:DEN:LAX:db-test';
 		const details = 'wcif:DbTest2025';
 		const failure = 'wcif:fail:DbTest2025';
 		setCache(fare, 'fare', TTL.FLIGHTS);
+		setCache(empty, true, TTL.FLIGHTS_EMPTY);
 		setCache(details, 'details', TTL.WCIF);
 		setCache(failure, true, TTL.WCIF_FAILURE);
 		const isStored = (key: string) => getCacheEntry(key, Infinity) !== null;
 		const cleanAtAge = (ms: number) => {
 			vi.setSystemTime(BASE_TIME + ms);
 			cleanExpired();
-			return [fare, details].map(isStored);
+			return [fare, empty, details].map(isStored);
 		};
 
-		expect(cleanAtAge(12 * HOUR)).toEqual([true, true]);
+		expect(cleanAtAge(12 * HOUR)).toEqual([true, true, true]);
 		expect(isStored(failure)).toBe(false);
-		expect(cleanAtAge(12 * HOUR + 1)).toEqual([false, true]);
-		expect(cleanAtAge(24 * HOUR)).toEqual([false, true]);
+		expect(getCacheEntry(empty, MAX_STALE.FLIGHTS_EMPTY)).not.toBeNull();
+		expect(cleanAtAge(12 * HOUR + 1)).toEqual([false, false, true]);
+		expect(cleanAtAge(24 * HOUR)).toEqual([false, false, true]);
 		expect(getCacheEntry(details, MAX_STALE.WCIF)).not.toBeNull();
-		expect(cleanAtAge(24 * HOUR + 1)).toEqual([false, false]);
+		expect(cleanAtAge(24 * HOUR + 1)).toEqual([false, false, false]);
 	});
 
 	it('getCache returns null and deletes row when JSON is corrupted', () => {

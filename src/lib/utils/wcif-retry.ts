@@ -2,6 +2,9 @@ import type { EnrichedCompetition, WCIFPublicData } from '$lib/server/wca/types'
 import { enrichWCIF } from './enrich-wcif';
 
 const MAX_CONCURRENT_WCIF = 6;
+// The server sends WCA this many at once. More would only wait there, holding the
+// browser's connections while fares are loading.
+const MAX_CONCURRENT_RECHECKS = 4;
 const MAX_RETRIES = 3;
 const MAX_RATE_LIMIT_ROUNDS = 4;
 
@@ -12,6 +15,11 @@ export interface WcifRetryOptions {
 	signal?: AbortSignal;
 	/** Called when pausing/resuming due to upstream 429 rate-limit responses. */
 	onRateLimitChange?: (limited: boolean) => void;
+	/**
+	 * 'accept' also takes expired details, marked `staleFrom`. 'recheck' replaces those
+	 * with fresh ones, and does nothing else. If that fails, the old details stay.
+	 */
+	expired?: 'accept' | 'recheck';
 }
 
 function abortableDelay(ms: number, signal?: AbortSignal): Promise<boolean> {
@@ -51,11 +59,14 @@ export async function retryUnknownComps(
 	onUpdate: (comps: EnrichedCompetition[]) => void,
 	options?: WcifRetryOptions
 ): Promise<void> {
-	const { targetIds, signal, onRateLimitChange } = options ?? {};
+	const { targetIds, signal, onRateLimitChange, expired } = options ?? {};
+	const recheck = expired === 'recheck';
 	const unknown = competitions.filter(
-		(c) => c.wcif === null && (!targetIds || targetIds.has(c.id))
+		(c) => (recheck ? c.wcif?.staleFrom : c.wcif === null) && (!targetIds || targetIds.has(c.id))
 	);
 	if (unknown.length === 0 || signal?.aborted) return;
+	// WCA lists the latest competitions first, and the page shows the soonest first.
+	if (recheck) unknown.sort((a, b) => a.start_date.localeCompare(b.start_date));
 
 	let errorAttempt = 0;
 	let rateLimitRounds = 0;
@@ -79,14 +90,15 @@ export async function retryUnknownComps(
 			let stopAttempt = false;
 			let rateLimitWaitMs = 0;
 			let cursor = 0;
-			const workerCount = Math.min(MAX_CONCURRENT_WCIF, remaining.length);
+			const maxConcurrent = recheck ? MAX_CONCURRENT_RECHECKS : MAX_CONCURRENT_WCIF;
+			const workerCount = Math.min(maxConcurrent, remaining.length);
 
 			const workers = Array.from({ length: workerCount }, async () => {
 				while (cursor < remaining.length && !stopAttempt && !signal?.aborted) {
 					const id = remaining[cursor++];
 					try {
 						const res = await fetch(
-							`/api/wcif/${encodeURIComponent(id)}`,
+							`/api/wcif/${encodeURIComponent(id)}${expired === 'accept' ? '?stale=1' : ''}`,
 							signal ? { signal } : undefined
 						);
 						if (!res.ok) {
@@ -101,11 +113,15 @@ export async function retryUnknownComps(
 							stillFailing.push(id);
 							continue;
 						}
-						const { wcif } = (await res.json()) as { wcif: WCIFPublicData };
+						const { wcif, staleFrom } = (await res.json()) as {
+							wcif: WCIFPublicData;
+							staleFrom?: string;
+						};
 						if (signal?.aborted) break;
 						const comp = competitions.find((c) => c.id === id);
 						if (comp) {
 							comp.wcif = enrichWCIF(comp.cancelled_at, wcif);
+							if (staleFrom) comp.wcif.staleFrom = staleFrom;
 							pendingFlush = true;
 							resolvedInAttempt++;
 							if (resolvedInAttempt % MAX_CONCURRENT_WCIF === 0 && pendingFlush) {

@@ -367,4 +367,65 @@ describe('retryUnknownComps', () => {
 		expect(vi.mocked(fetch).mock.calls.length).toBeLessThanOrEqual(2);
 		expect(comps[0].wcif).toBeNull();
 	});
+
+	describe('expired details', () => {
+		const READ_AT = '2025-07-01T10:00:00.000Z';
+		const respond = (body: unknown) =>
+			Promise.resolve({ ok: true, status: 200, json: async () => body } as unknown as Response);
+		const urls = () => vi.mocked(fetch).mock.calls.map((c) => String(c[0]));
+		const run = async (promise: Promise<void>) => {
+			await vi.runAllTimersAsync();
+			await promise;
+		};
+		const oldComp = (id: string) =>
+			makeEnrichedCompetition({
+				id,
+				wcif: {
+					onTheSpotRegistration: false,
+					competitorLimit: 100,
+					competitorCount: 10,
+					registrationStatus: 'open',
+					scheduleStartTime: null,
+					scheduleEndTime: null,
+					venueTimezone: null,
+					staleFrom: READ_AT
+				}
+			});
+
+		it('are accepted with the time they were read, then replaced by a recheck', async () => {
+			const comps = [makeEnrichedCompetition({ id: 'CompA', wcif: null })];
+			vi.mocked(fetch).mockImplementation((url) =>
+				respond(
+					String(url).includes('stale=1')
+						? { wcif: makeWCIF({ competitorCount: 40 }), staleFrom: READ_AT }
+						: { wcif: makeWCIF({ competitorCount: 41 }) }
+				)
+			);
+
+			await run(retryUnknownComps(comps, vi.fn(), { expired: 'accept' }));
+			expect(comps[0].wcif).toMatchObject({ competitorCount: 40, staleFrom: READ_AT });
+
+			await run(retryUnknownComps(comps, vi.fn(), { expired: 'recheck' }));
+			expect(comps[0].wcif?.competitorCount).toBe(41);
+			expect(comps[0].wcif?.staleFrom).toBeUndefined();
+			expect(urls()).toEqual(['/api/wcif/CompA?stale=1', '/api/wcif/CompA']);
+		});
+
+		it('stay, with their age, when the recheck fails', async () => {
+			const comps = [oldComp('CompA')];
+			vi.mocked(fetch).mockImplementation(() => mockFetchFail(502));
+			await run(retryUnknownComps(comps, vi.fn(), { expired: 'recheck' }));
+			expect(comps[0].wcif).toMatchObject({ competitorCount: 10, staleFrom: READ_AT });
+		});
+
+		it('are rechecked soonest first', async () => {
+			const comps = ['2025-09-03', '2025-09-01', '2025-09-02'].map((start_date) => ({
+				...oldComp(start_date),
+				start_date
+			}));
+			vi.mocked(fetch).mockImplementation(() => respond({ wcif: makeWCIF() }));
+			await run(retryUnknownComps(comps, vi.fn(), { expired: 'recheck' }));
+			expect(urls().map((u) => u.slice(-1))).toEqual(['1', '2', '3']);
+		});
+	});
 });

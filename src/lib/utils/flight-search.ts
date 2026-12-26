@@ -9,6 +9,7 @@ interface FlightApiResponse extends FlightSearchResult {
 	fallbackUrl?: string;
 	roundTripFallbackUrl?: string;
 	pricingMode?: 'round-trip-total' | 'one-way';
+	stale?: boolean;
 }
 
 /**
@@ -118,10 +119,13 @@ export interface FlightSearchOptions {
 		leaveEarlyLocal?: string | null;
 	};
 	/**
-	 * True while WCIF details are still loading. Competitions without details then
-	 * wait their turn instead of being searched without a schedule or status.
+	 * True while this competition's WCIF details are still loading, or being checked
+	 * again. Until then it waits its turn if it has no details, or old ones that say
+	 * closed: it may have reopened.
 	 */
-	detailsPending?: () => boolean;
+	detailsPending?: (comp: EnrichedCompetition) => boolean;
+	/** Accept expired "no flights" answers. Called with a competition's ID when it used one. */
+	onStale?: (compId: string) => void;
 }
 
 /**
@@ -219,6 +223,7 @@ function buildFlightsApiUrl(params: {
 	outboundDepartDate?: string;
 	outboundSegments?: FlightSegmentRef[];
 	skipCache?: boolean;
+	acceptStale?: boolean;
 	currency?: string;
 	maxStops?: number | null;
 }): string {
@@ -240,6 +245,8 @@ function buildFlightsApiUrl(params: {
 	}
 	if (params.skipCache) {
 		parts.push('nocache=1');
+	} else if (params.acceptStale) {
+		parts.push('stale=1');
 	}
 	const currency = params.currency?.toUpperCase();
 	if (currency && currency !== 'USD') {
@@ -338,6 +345,7 @@ export async function fetchFlightForAirport(
 		maxStops?: number | null;
 		activeEvents?: string[];
 		arrivalBufferMinutes?: number;
+		onStale?: () => void;
 	}
 ): Promise<FetchFlightResult> {
 	if (signal?.aborted) {
@@ -354,6 +362,7 @@ export async function fetchFlightForAirport(
 		departDate,
 		returnDate,
 		skipCache,
+		acceptStale: Boolean(options?.onStale),
 		currency: options?.currency,
 		maxStops: options?.maxStops
 	});
@@ -367,6 +376,7 @@ export async function fetchFlightForAirport(
 	}
 
 	const { data } = outcome;
+	if (data.stale) options?.onStale?.();
 	if (data.flights.length === 0) {
 		emit({ kind: 'empty', origin: homeAirport, destination: destIata, daysBefore });
 		return { kind: 'empty', fallbackUrl: data.fallbackUrl ?? null };
@@ -449,6 +459,7 @@ async function searchSingleDay(
 		maxStops?: number | null;
 		activeEvents?: string[];
 		arrivalBufferMinutes?: number;
+		onStale?: () => void;
 	}
 ): Promise<{
 	dayResult: DayResult | null;
@@ -616,11 +627,13 @@ export async function searchFlightsForComp(
 		activeEvents,
 		arrivalBufferMinutes: options?.arrivalBufferMinutes
 	};
+	const onStale = options?.onStale;
 	const daySearchOptions = {
 		currency,
 		maxStops: options?.maxStops,
 		activeEvents,
-		arrivalBufferMinutes: options?.arrivalBufferMinutes
+		arrivalBufferMinutes: options?.arrivalBufferMinutes,
+		onStale: onStale && (() => onStale(comp.id))
 	};
 
 	// Per-origin config. Each origin gets its own allNearby (excluding itself so
@@ -857,8 +870,10 @@ export async function searchFlightsForComp(
 			.sort((a, b) => a.flight.price - b.flight.price)[0] ?? null;
 
 	const succeededRoutes = new Set<string>();
-	for (const item of deduped.values()) {
-		succeededRoutes.add(`${item.flight.origin}:${item.flight.destination}`);
+	const servedRoutes = new Set<string>();
+	for (const { flight, daysBefore } of deduped.values()) {
+		succeededRoutes.add(`${flight.origin}:${flight.destination}`);
+		servedRoutes.add(`${flight.origin}:${flight.destination}:${daysBefore}`);
 	}
 	const failedAirports = buildFailedAirports(succeededRoutes);
 
@@ -870,6 +885,7 @@ export async function searchFlightsForComp(
 		nearestAirportIata: chosen.nearestAirportIata,
 		...(failedAirports.length > 0 ? { failedAirports } : {}),
 		itineraries,
+		servedRoutes: [...servedRoutes],
 		returnDateUsed: returnDate,
 		currency
 	};
@@ -1362,15 +1378,15 @@ export async function fetchFlightsForCompetitions(
 
 	const newFlights = new Map<string, CompFlightData>();
 
+	const isReady = (c: EnrichedCompetition) => c.wcif !== null && !(c.wcif.staleFrom && isClosed(c));
+
 	const takeNext = async (bucket: EnrichedCompetition[]): Promise<EnrichedCompetition | null> => {
 		while (bucket.length > 0 && !signal?.aborted) {
-			let idx = bucket.findIndex((c) => c.wcif !== null);
+			let idx = bucket.findIndex(isReady);
+			if (idx === -1) idx = bucket.findIndex((c) => !options?.detailsPending?.(c));
 			if (idx === -1) {
-				if (options?.detailsPending?.()) {
-					await abortableSleep(DETAILS_POLL_MS, signal);
-					continue;
-				}
-				idx = 0;
+				await abortableSleep(DETAILS_POLL_MS, signal);
+				continue;
 			}
 			const [comp] = bucket.splice(idx, 1);
 			if (bucket === priority && isClosed(comp)) {

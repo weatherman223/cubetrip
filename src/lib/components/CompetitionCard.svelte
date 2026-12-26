@@ -95,7 +95,11 @@
 	}
 
 	const statusConfig = $derived(
-		getStatusTailwind(competition.wcif?.registrationStatus, isCancelled)
+		getStatusTailwind(
+			competition.wcif?.registrationStatus,
+			isCancelled,
+			competition.wcif?.staleFrom
+		)
 	);
 
 	const competitorLimit = $derived(
@@ -236,7 +240,9 @@
 						{/if}
 					</p>
 					{#if dataFetchedAt}
-						<p class="text-[8px] text-slate-400">Updated {timeAgo(dataFetchedAt)}</p>
+						<p class="text-[8px] text-slate-400">
+							Updated {timeAgo(competition.wcif?.staleFrom ?? dataFetchedAt)}
+						</p>
 					{/if}
 				</div>
 				<div>

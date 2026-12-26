@@ -2,7 +2,7 @@ import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { fetchWCIF, WCAApiError } from '$lib/server/wca';
 import type { WCIFPublicData } from '$lib/server/wca/types';
-import { getCache, setCache, deleteCache, TTL } from '$lib/server/cache';
+import { getCache, getCacheEntry, setCache, deleteCache, TTL, MAX_STALE } from '$lib/server/cache';
 import { logger } from '$lib/server/logger';
 import { apiError } from '$lib/server/api-errors';
 
@@ -12,7 +12,9 @@ const WCA_ID_RE = /^[A-Za-z0-9]+$/;
  * GET /api/wcif/:id
  * Fetches enriched WCIF public data for a competition (registration status, schedule, competitor count).
  * Results are cached for 2 hours (success) or 5 minutes (failure). ?nocache=1 bypasses both caches.
- * Response: { wcif: WCIFPublicData }
+ * ?stale=1 also accepts expired details up to 24 hours old, returned with `staleFrom`:
+ * the time they were read.
+ * Response: { wcif: WCIFPublicData, staleFrom?: string }
  */
 export const GET: RequestHandler = async ({ params, url }) => {
 	const { id } = params;
@@ -32,6 +34,13 @@ export const GET: RequestHandler = async ({ params, url }) => {
 	if (!skipCache) {
 		const cached = getCache<WCIFPublicData>(cacheKey);
 		if (cached) return json({ wcif: cached });
+		if (url.searchParams.get('stale') === '1') {
+			const old = getCacheEntry<WCIFPublicData>(cacheKey, MAX_STALE.WCIF);
+			if (old) {
+				const staleFrom = new Date(old.expiresAt - TTL.WCIF).toISOString();
+				return json({ wcif: old.value, staleFrom });
+			}
+		}
 		if (getCache<boolean>(failKey)) {
 			return apiError('UPSTREAM_UNAVAILABLE', 'WCA API temporarily unavailable', 502);
 		}

@@ -17,6 +17,7 @@ vi.mock('$lib/server/flights', () => ({
 
 vi.mock('$lib/server/cache', () => ({
 	getCache: vi.fn(() => null),
+	getCacheEntry: vi.fn(() => null),
 	setCache: vi.fn(),
 	deleteCache: vi.fn(),
 	TTL: {
@@ -25,7 +26,8 @@ vi.mock('$lib/server/cache', () => ({
 		FLIGHTS: 43200000,
 		FLIGHTS_EMPTY: 7200000,
 		FLIGHT_FAILURE: 300000
-	}
+	},
+	MAX_STALE: { FLIGHTS_EMPTY: 36000000 }
 }));
 
 vi.mock('$lib/server/cache/coalesce', () => ({
@@ -49,7 +51,7 @@ vi.mock('$lib/server/flights/request-queue', () => {
 
 import { GET } from './+server';
 import { flightProvider } from '$lib/server/flights';
-import { getCache, setCache, deleteCache, TTL } from '$lib/server/cache';
+import { getCache, getCacheEntry, setCache, deleteCache, TTL } from '$lib/server/cache';
 import { withCoalesce } from '$lib/server/cache/coalesce';
 import { encodeFlightSearch, buildFlightsUrl } from '$lib/server/flights/protobuf-encoder';
 import { QueueFullError } from '$lib/server/flights/request-queue';
@@ -68,6 +70,7 @@ describe('GET /api/flights', () => {
 		vi.useFakeTimers({ now: new Date('2025-07-01T00:00:00Z') });
 		vi.mocked(flightProvider.searchFlights).mockReset();
 		vi.mocked(getCache).mockReset().mockReturnValue(null);
+		vi.mocked(getCacheEntry).mockReset().mockReturnValue(null);
 		vi.mocked(setCache).mockReset();
 		vi.mocked(deleteCache).mockReset();
 		vi.mocked(withCoalesce).mockClear();
@@ -590,5 +593,55 @@ describe('GET /api/flights', () => {
 			const body = await res.json();
 			expect(body.code).toBe('INVALID_PARAMETER');
 		}
+	});
+
+	describe('expired answers', () => {
+		const SUFFIX = 'DEN:LAX:2025-08-01:2025-08-05';
+		/** Rows that expired an hour ago, for whatever key is asked for. */
+		const expireRows = (...keys: string[]) =>
+			vi
+				.mocked(getCacheEntry)
+				.mockImplementation((key: string) =>
+					keys.includes(key) ? { value: true as never, expiresAt: Date.now() - 3600_000 } : null
+				);
+
+		beforeEach(() => {
+			vi.mocked(flightProvider.searchFlights).mockResolvedValue({
+				flights: [{ price: 300 } as never],
+				fetchedAt: '2025-07-01T00:00:00Z'
+			});
+		});
+
+		it('stale=1 returns an expired "no flights" with its real age, even after a failed recheck', async () => {
+			expireRows(`flights:empty:${SUFFIX}`);
+			vi.mocked(getCache).mockImplementation((key: string) =>
+				key === `flights:fail:${SUFFIX}` ? (true as never) : null
+			);
+
+			const res = await GET(event({ ...validParams, stale: '1' }));
+			expect(res.status).toBe(200);
+			expect(await res.json()).toMatchObject({
+				flights: [],
+				stale: true,
+				fetchedAt: '2025-06-30T21:00:00.000Z', // 2h to live, expired 1h ago
+				fallbackUrl: expect.any(String)
+			});
+			expect(flightProvider.searchFlights).not.toHaveBeenCalled();
+		});
+
+		it('stale=1 never returns an expired fare', async () => {
+			expireRows(`flights:${SUFFIX}`);
+			const body = await (await GET(event({ ...validParams, stale: '1' }))).json();
+			expect(body.stale).toBeUndefined();
+			expect(body.flights).toEqual([{ price: 300 }]);
+			expect(flightProvider.searchFlights).toHaveBeenCalledOnce();
+		});
+
+		it('asks Google when stale=1 is missing', async () => {
+			expireRows(`flights:empty:${SUFFIX}`);
+			const body = await (await GET(event(validParams))).json();
+			expect(body.stale).toBeUndefined();
+			expect(flightProvider.searchFlights).toHaveBeenCalledOnce();
+		});
 	});
 });

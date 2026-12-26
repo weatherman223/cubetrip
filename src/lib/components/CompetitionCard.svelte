@@ -4,6 +4,7 @@
 	import type { FailedAirportProbe } from '$lib/types';
 	import { formatMoney, formatMinorCurrency } from '$lib/utils/currency';
 	import { EVENT_NAMES } from '$lib/utils/events';
+	import { getRegistrationStatus } from '$lib/utils/enrich-wcif';
 	import { getStatusTailwind } from '$lib/utils/status-display';
 	import EventIcon from './EventIcon.svelte';
 
@@ -94,9 +95,7 @@
 		return str.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
 	}
 
-	const statusConfig = $derived(
-		getStatusTailwind(competition.wcif?.registrationStatus, isCancelled)
-	);
+	const statusConfig = $derived(getStatusTailwind(getRegistrationStatus(competition), isCancelled));
 
 	const competitorLimit = $derived(
 		competition.wcif?.competitorLimit ?? competition.competitor_limit

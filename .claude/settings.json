@@ -1,0 +1,23 @@
+{
+	"hooks": {
+		"SessionStart": [
+			{
+				"hooks": [
+					{ "type": "command", "command": "sh \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/shell.sh" }
+				]
+			}
+		],
+		"PreToolUse": [
+			{
+				"matcher": "Bash",
+				"hooks": [
+					{
+						"type": "command",
+						"command": "node \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/commands.mjs",
+						"timeout": 10
+					}
+				]
+			}
+		]
+	}
+}

@@ -1,9 +1,9 @@
 import { delay } from '$lib/utils/delay';
 
-// Queue tuning. Keep concurrency and spacing conservative enough (4 concurrent @
-// 350ms spacing) to avoid triggering Google Flights "Verifying..." bot checks
-// during weekend-scale searches and return-flight lookups, while queue depth
-// (100) absorbs burst fan-outs without immediately throwing 429s.
+// Queue tuning. Keep concurrency and spacing conservative enough to avoid
+// triggering Google Flights "Verifying..." bot checks during weekend-scale
+// searches and return-flight lookups, while queue depth absorbs burst fan-outs
+// without immediately throwing 429s. CLAUDE.md and the README point here.
 const MAX_QUEUE_DEPTH = 100;
 const MAX_CONCURRENT = 4;
 const MIN_SPACING_MS = 350;
@@ -30,8 +30,8 @@ export class RequestQueue {
 
 	/**
 	 * Enqueue a function to run with rate limiting.
-	 * Max 3 concurrent, min 1s spacing, exponential backoff on errors.
-	 * Rejects immediately if queue depth exceeds 50.
+	 * Waits for a free slot and the minimum spacing, with exponential backoff on
+	 * errors. Rejects immediately if the queue is full.
 	 */
 	async enqueue<T>(fn: () => Promise<T>): Promise<T> {
 		if (this.pending >= MAX_QUEUE_DEPTH) {

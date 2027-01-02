@@ -9,9 +9,9 @@ root=$1 home=$2
 mkdir -p /srv/run /home/user
 mount --bind "$root" /srv/run
 mount --bind "$root/home" /home/user             # the copy is at /home/user/cubetrip, like the real thing
-# What a run changes in Claude Code's own folder is thrown away with it.
-mkdir "$root/claude" "$root/claude.work"
-mount -t overlay overlay -o "lowerdir=$home/.claude,upperdir=$root/claude,workdir=$root/claude.work" "$home/.claude"
+# What a run changes in the home folder is thrown away with it.
+mkdir "$root/changes" "$root/changes.work"
+mount -t overlay overlay -o "lowerdir=$home,upperdir=$root/changes,workdir=$root/changes.work" "$home"
 mount -t tmpfs none "$(dirname "$root")"         # other runs
 mount --bind /srv/run/tmp /tmp                #  and the real session's files in /tmp
 # Past sessions hold private work. Claude Code gets empty folders instead.

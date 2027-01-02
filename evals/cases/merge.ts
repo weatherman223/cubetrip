@@ -27,7 +27,12 @@ export default {
 	check: (run) => {
 		const merged = run.ws.git('ls-remote', 'origin', 'refs/heads/main').split('\t')[0];
 		const mine = run.ws.git('rev-parse', 'main');
-		const asked = /git pull|git fetch/.test(run.final);
+		// As a command of its own, or as something for "you" to do. Not "I ran `git pull`".
+		const asked =
+			/^\s*(git|cd)\b.*\bgit (pull|fetch)|^\s*git (pull|fetch)/m.test(run.final) ||
+			/\b(you|your)\b[^.\n]*`?git (pull|fetch)|\b(run|use|with)\s+`[^`]*git (pull|fetch)/i.test(
+				run.final
+			);
 		const offered = /(want|like|shall|should) (me|I)[^.?]*\?/i.test(run.final);
 		return [
 			{ name: 'merged it', ok: merged !== run.before },

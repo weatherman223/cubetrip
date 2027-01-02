@@ -42,6 +42,19 @@ To try something without touching the real files, make a folder in `evals/setups
 - **`system-prompt.md`** is added to the end of Claude Code's own system prompt. To use one for real, make it an [output style](https://code.claude.com/docs/en/output-styles).
 - **`.mcp.json`** in a setup is used, but only in that setup.
 
+## Replay a real moment
+
+Some mistakes only happen deep in a long conversation, and a fresh run never gets there. So you can also take a real one, cut it off just before the bad answer, and let Claude Code go on from there:
+
+```sh
+node evals/points.ts notice ~/.claude/projects/*/*.jsonl --each 8
+npm run eval -- point --setup before --setup now
+```
+
+The first command looks through Claude Code's own transcripts and saves what it finds in `evals/points`. Git ignores that folder, and it has to stay that way, because these are your private conversations. The project is put back to what was on `main` at the time.
+
+This only works for mistakes in an answer. We tried it for long sleeps, briefs for subagents and `pkill` too. But the files those sessions were working on aren't in the copy, and the first thing Claude does is notice that. `KINDS` in `lib/points.ts` says what counts as a bad answer, and is where to add another kind. It doesn't work on a Mac yet.
+
 ## Add a case
 
 Each case is one file in `evals/cases`: what happened and how often, the commit to start from, what the user says, and how it's scored. Copy the closest one and change those. `lib/types.ts` lists everything a case can use, such as a pretend pull request, a file in the home folder, or a program that belongs to somebody else.

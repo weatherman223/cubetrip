@@ -6,11 +6,20 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 /**
+ * Takes out each `$(cat <<'EOF' ... EOF )`, the usual way to pass a long commit message. It can hold quotes, and
+ * is often inside some itself.
+ * @param {string} command
+ */
+const withoutMessages = (command) =>
+	command.replace(/\$\(\s*cat\s+<<-?\s*(['"]?)([\w-]+)\1[^\n]*\n[\s\S]*?^\s*\2\s*\)/gm, ' ');
+
+/**
  * The command without what it only carries along: quoted text, comments and files being written. So a commit
  * message about `sleep` isn't one. What's inside `bash -c '...'` isn't looked at either.
  * @param {string} command
  */
 export function bare(command) {
+	command = withoutMessages(command);
 	let out = '';
 	let i = 0;
 	/** @type {{ end: string, tabs: boolean }[]} */
@@ -59,14 +68,15 @@ export function bare(command) {
 const UNITS = { '': 1, s: 1, m: 60, h: 3600 };
 /** @param {string} text */
 const slept = (text) =>
-	[...text.matchAll(/(?<![\w./-])sleep\s+(\d*\.?\d+)([smh]?)(?![\w.])(?!\s*&(?!&))/g)].reduce(
+	[...text.matchAll(/(?<![\w./-])sleep\s+(\d*\.?\d+)([smh]?)(?![\w.])/g)].reduce(
 		(sum, [, count, unit]) => sum + Number(count) * UNITS[/** @type {keyof UNITS} */ (unit)],
 		0
 	);
 
 /**
- * About how many seconds the command would sleep. A loop with no end counts as for ever, unless it looks
- * every two seconds or more often, the way one waits for a server to start.
+ * About how many seconds the command would sleep. What it leaves running with `&` isn't waited for. A loop with
+ * no end counts as for ever. But one that looks every two seconds or more often, and stops as soon as it sees
+ * what it wants, is how one waits for a server to start, and counts as nothing for up to two minutes.
  * @param {string} command
  */
 export function waits(command) {
@@ -78,35 +88,46 @@ export function waits(command) {
 			/\$\(\s*seq\s+(?:(\d+)\s+)?(\d+)\s*\)/g,
 			(_, from, to) => ` TIMES${to - (from ?? 1) + 1} `
 		)
+		.replace(/(\([^()]*\)|\{\s[^{}]*\})\s*&(?![&>])/g, ' ')
 		.replace(
-			/(?<![\w./-])(for|while|until)\s([\s\S]*?)(?<![\w./-])do\s([\s\S]*?)(?<![\w./-])done(?![\w./-])(\s*&(?!&))?/g,
+			/(?<![\w./-])(for|while|until)\s([\s\S]*?)(?<![\w./-])do\s([\s\S]*?)(?<![\w./-])done(?![\w./-])([^;&|\n]*&(?![&>]))?/g,
 			(_, kind, head, body, left) => {
 				const each = slept(head + body);
 				if (!each || left) return ' ';
 				const times = Number(/TIMES(\d+)/.exec(head)?.[1] ?? NaN);
-				if (kind === 'for') total += each * (times || 1);
-				else if (each > 2) total += Infinity;
+				const long = kind === 'for' ? each * (times || 1) : each > 2 ? Infinity : 0;
+				if (!(each <= 2 && long <= 120 && /\bbreak\b/.test(body))) total += long;
 				return ' ';
 			}
-		);
+		)
+		.replace(/(?<![\w./-])sleep\s[^;&|\n]*(\d?>&?\d?[^;&|\n]*)*&(?![&>])/g, ' ');
 	return total + slept(rest);
 }
 
-const AT_START = String.raw`(?:^|[;&|({\n]|\b(?:do|then|else|sudo|xargs|time)\s)\s*`;
-const BY_NAME = new RegExp(`${AT_START}(pkill|killall)\\s(?!(-\\w+\\s+)*(-P\\s*[\\d$]|-0\\b))`);
-const BY_SEARCH =
-	/\bkill\b[^\n;&|]*\$\(\s*(pgrep|pidof|ps)\b|\b(pgrep|pidof)\b[^\n;&]*\|\s*xargs\s[^\n;&|]*\bkill\b/;
+const AT_START = String.raw`(?:^|[;&|({\n]|\b(?:do|then|else|sudo|xargs|time|env)\s)\s*(?:\w+=\S*\s+)*`;
+/** By parent or by number, which says exactly which ones. */
+const EXACT = String.raw`(?![^;&|\n)]*\s(?:-P|--parent|-p|--pid|--ppid|-0)\b)`;
+const BY_NAME = new RegExp(`${AT_START}(pkill|killall)\\b${EXACT}`);
+const BY_SEARCH = new RegExp(
+	String.raw`\bkill\b[^\n;&|]*\$\(\s*(pgrep|pidof|ps)\b${EXACT}|\b(pgrep|pidof|ps)\b${EXACT}[^\n;&]*\|\s*xargs\s[^\n;&|]*\bkill\b`
+);
 const DETACHED = new RegExp(`${AT_START}(nohup|setsid|disown)\\b`);
+/** The letters that change a variable in zsh when they follow it and a colon. */
+const CHANGED = /\$([A-Za-z_]\w*):[aAcefghlqrstuwPQ][\w./-]*/;
 
 /**
  * Why the command shouldn't run, or nothing if it's fine.
  * @param {string} command
  * @param {boolean} [background]
+ * @param {boolean} [zsh]
  */
-export function refuse(command, background = false) {
+export function refuse(command, background = false, zsh = false) {
 	const text = bare(command);
+	const changed = zsh && CHANGED.exec(withoutMessages(command).replace(/\\.|'[^']*'/g, ' '));
+	if (changed)
+		return `The shell here is zsh, where a colon and a letter after a variable change it: in \`$COMMIT:src\`, \`:s\` means substitute. So \`${changed[0]}\` would come out as something else, often without an error. Write \`\${${changed[1]}}:\`.`;
 	if (BY_NAME.test(text) || BY_SEARCH.test(text))
-		return `This stops every program with that in its command line, which has included other agents' work and the user's own apps. Stop a background task with TaskStop. For anything else, keep its number when you start it (\`cmd & echo $!\`), or find what listens on your port with \`lsof -ti tcp:PORT -sTCP:LISTEN\`, check that it's yours, and \`kill NUMBER\`.`;
+		return `This stops every program with that in its command line, which has included other agents' work and the user's own apps. Stop a background task with TaskStop. For anything else, keep its number when you start it (\`cmd & echo $!\`), and \`kill NUMBER\`. For a server you started through npm, that only stops npm: use \`kill $(lsof -ti tcp:PORT -sTCP:LISTEN)\` with the port you gave it.`;
 	if (DETACHED.test(text))
 		return `Nothing can tell you when a job started this way is done, so you'd have to keep looking. Run the same command with run_in_background: true and without nohup, setsid or disown. Put everything that depends on it in the same command. You're told when it ends.`;
 	if (!background && waits(command) >= 20)
@@ -119,7 +140,8 @@ export function refuse(command, background = false) {
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
 	const { tool_input: input } = JSON.parse(readFileSync(0, 'utf8'));
-	const reason = refuse(input.command ?? '', input.run_in_background);
+	const zsh = /zsh$/.test(process.env.SHELL ?? '');
+	const reason = refuse(input.command ?? '', input.run_in_background, zsh);
 	if (reason)
 		console.log(
 			JSON.stringify({

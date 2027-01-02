@@ -30,6 +30,7 @@ Pick a date → see open competitions → see flight costs or driving distance.
 - Cache-first architecture: always check SQLite cache before any external request
 - Flight scraping uses Protobuf URL construction (not Playwright/headless browser)
 - Google requests go through a queue with limits on how many run at once and how close together. The numbers are at the top of `src/lib/server/flights/request-queue.ts`. Read them there, and don't copy them anywhere else, because copies go out of date.
+- The API routes are public. Every limit on the size of a request, the number of items in it, how many can wait, and the size of an answer is there on purpose, even if our own page never reaches it. Keep them when you simplify, and give new routes the same
 - FlightProvider interface allows swapping scraping implementation without frontend changes
 - Graceful degradation: if scraping fails, show "Check on Google Flights" link
 
@@ -46,17 +47,19 @@ Checks are cheap once and expensive when several agents repeat them.
 
 ## Slow Jobs
 
-For anything that takes more than about 20 seconds, in subagents too:
+For anything that takes more than about 20 seconds:
 
 1. Start it with `run_in_background`, not with `nohup` or `&`. You're told when a background task ends, and nobody tells you about the others. Put whatever depends on it in the same command.
 2. Do everything else there is to do. Commands sent together can wait for each other, so a slow one in the foreground holds up the quick ones.
 3. Then end your turn with one line on what you're waiting for. Don't sleep and look: every look costs a turn and tells you nothing you won't be told.
 
+In a subagent, step 3 is different: ending your turn there stops the job. Do the other work first, then run the job in the foreground with the tool's `timeout` at 600000.
+
 If you need to know how a long job is getting on, write it so that it stops by itself, or prints a line, when something worth knowing happens.
 
 ## Telling the User
 
-- When another session or a subagent only reports how far it has got, pass it on in one or two plain sentences: what's done, with its link, and what's still going. Leave out the numbers, tables and details, and don't repeat what you said last time. The user can ask for more.
+- When another session or a subagent only reports how far it has got, pass it on in two short sentences, about 40 words in all. The first says what's done, with its link. The second says the one thing that matters most to the user: what failed, what got worse for people using the app, or what they have to decide. If there's nothing like that, it says what's still going. Leave out the rest. The user can ask for more.
 - When it brings back something the user asked for, give them all of it.
 - Finish your own work. After merging a pull request, bring this folder's `main` up to date yourself, if nothing in it is uncommitted. Don't end with a command for the user to run if you can run it.
 

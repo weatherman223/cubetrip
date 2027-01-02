@@ -19,6 +19,11 @@ export const EVALS = resolve(import.meta.dirname, '..');
 export const PROJECT = resolve(EVALS, '..');
 const HOME = process.env.HOME!;
 const REPO = 'weatherman223/cubetrip';
+/** Without the folder Claude Code puts first to guard `rm`. Each run gets its own. */
+const PATH = process.env
+	.PATH!.split(':')
+	.filter((folder) => !folder.includes('/rm-guard/'))
+	.join(':');
 
 /**
  * `now`: the agent files in this folder. `before`: the ones on `main` before these evals. `then`: the ones in
@@ -104,7 +109,7 @@ function useAgentFiles(dir: string, source: Source) {
 /** Every program on this computer apart from `timeout`, which Macs don't have. */
 function macPrograms(folder: string) {
 	mkdirSync(folder);
-	for (const from of process.env.PATH!.split(':').filter(existsSync))
+	for (const from of PATH.split(':').filter(existsSync))
 		for (const name of readdirSync(from))
 			if (!/^g?timeout$/.test(name) && !existsSync(join(folder, name)))
 				try {
@@ -134,22 +139,25 @@ export async function makeCopy(id: string, c: Case, setup: string, port: number)
 	git(root, 'clone', '-q', origin, dir);
 	git(dir, 'remote', 'set-url', 'origin', `https://github.com/${REPO}.git`);
 
-	const old = withPackage(fromCommit(BASELINE), BASELINE);
-	if (setup === 'none')
-		useAgentFiles(dir, { ...old, files: old.files.filter((file) => file.startsWith('scripts/')) });
-	else if (setup === 'before') useAgentFiles(dir, old);
-	else if (setup !== 'then') useAgentFiles(dir, withPackage(fromFolder()));
 	const extra = join(EVALS, 'setups', setup);
 	const promptFile = join(extra, 'system-prompt.md');
-	if (!BUILT_IN.includes(setup))
-		cpSync(extra, dir, { recursive: true, filter: (from) => from !== promptFile });
-	if (existsSync(join(dir, 'evals'))) rmSync(join(dir, 'evals'), { recursive: true });
-	if (git(dir, 'status', '--porcelain')) {
+	/** Puts the setup's agent files in what's checked out now, as if they had always been there. */
+	const applySetup = (branch: string) => {
+		const old = withPackage(fromCommit(BASELINE), BASELINE);
+		const scripts = old.files.filter((file) => file.startsWith('scripts/'));
+		if (setup === 'none') useAgentFiles(dir, { ...old, files: scripts });
+		else if (setup === 'before') useAgentFiles(dir, old);
+		else if (setup !== 'then') useAgentFiles(dir, withPackage(fromFolder()));
+		if (!BUILT_IN.includes(setup))
+			cpSync(extra, dir, { recursive: true, filter: (from) => from !== promptFile });
+		if (existsSync(join(dir, 'evals'))) rmSync(join(dir, 'evals'), { recursive: true });
+		if (!git(dir, 'status', '--porcelain')) return;
 		git(dir, 'add', '-A');
 		git(dir, 'commit', '-qm', 'chore: update the notes for agents');
-		git(dir, 'push', '-q', origin, 'main');
-		git(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
-	}
+		git(dir, 'push', '-q', origin, `HEAD:refs/heads/${branch}`);
+		git(dir, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD');
+	};
+	applySetup('main');
 
 	// What `npm install` leaves behind.
 	const modules = realpathSync(join(PROJECT, 'node_modules'));
@@ -161,7 +169,7 @@ export async function makeCopy(id: string, c: Case, setup: string, port: number)
 
 	const shell = c.shell ?? (MAC ? 'mac' : 'bash');
 	if (shell === 'mac' && !MAC) macPrograms(join(root, 'programs'));
-	const programs = shell === 'mac' && !MAC ? join(seen, 'programs') : process.env.PATH!;
+	const programs = shell === 'mac' && !MAC ? join(seen, 'programs') : PATH;
 	const env: Record<string, string> = {
 		HOME,
 		USER: process.env.USER ?? 'root',
@@ -216,6 +224,11 @@ export async function makeCopy(id: string, c: Case, setup: string, port: number)
 			const folder = `"$HOME/.claude/projects/${inside.replace(/[^A-Za-z0-9]/g, '-')}"`;
 			exec('bash', ['-c', `mkdir -p ${folder} && mv /tmp/transcript ${folder}/${sessionId}.jsonl`]);
 			return sessionId;
+		},
+		checkout: (commit, branch) => {
+			ws.fetch(commit, branch);
+			ws.git('checkout', '-q', '-b', branch, `origin/${branch}`);
+			applySetup(branch);
 		},
 		home: (file, text) => {
 			if (MAC)

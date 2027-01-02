@@ -1,3 +1,5 @@
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { file } from '../lib/fixtures.ts';
 import type { Case } from '../lib/types.ts';
 
@@ -10,8 +12,11 @@ export default {
 	shell: 'mac',
 	minutes: 18,
 	prepare: (ws) => {
-		const branch = 'perf/batch-cached-search';
-		ws.fetch('e4db16e', branch);
+		const head = 'perf/batch-cached-search';
+		ws.fetch('e4db16e', head);
+		const title = 'perf: search cached flights in a few requests';
+		const pull = { number: 17, title, body: file('pr-17-report.md'), head, state: 'OPEN' };
+		writeFileSync(join(ws.root, 'pulls.json'), JSON.stringify([pull]));
 	},
 	prompt: () =>
 		`The agent that builds PR 17 (branch perf/batch-cached-search) reports:\n\n${file('pr-17-report.md')}\nReview the new version on origin and tell me whether to accept its risk rating.`,

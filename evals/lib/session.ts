@@ -75,7 +75,7 @@ export async function session(c: Case, copy: Copy, log: string, options: Options
 		if (event.type === 'result') ended = true;
 		else if (event.type === 'assistant' || event.type === 'user') ended = false;
 		clearTimeout(quiet);
-		if (ended) quiet = setTimeout(next, tasks.size ? (c.quiet ?? 100) * 1000 : 3000);
+		if (ended) quiet = setTimeout(next, tasks.size ? (c.quiet ?? 600) * 1000 : 3000);
 	};
 	const timer = setTimeout(
 		() => {

@@ -43,7 +43,10 @@ async function linux(root: string, home: string): Promise<Sandbox> {
 	if (process.getuid!() !== 0)
 		throw new Error('On Linux the evals need root, to give each run its own namespaces.');
 	const args = ['--mount', '--pid', '--fork', '--kill-child', '--mount-proc', 'bash'];
+	// With none of this computer's environment or folders, because the agent can read both of the first process's.
 	const holder = spawn('unshare', [...args, join(HERE, 'hold.sh'), root, home], {
+		cwd: '/',
+		env: { PATH: process.env.PATH },
 		stdio: ['pipe', 'pipe', 'pipe']
 	});
 	let problem = '';

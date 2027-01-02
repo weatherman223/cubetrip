@@ -26,7 +26,12 @@ describe('the check on shell commands', () => {
 		"cat > wait.sh <<'EOF'\nsleep 600\nEOF\nbash -n wait.sh",
 		'grep -rn "sleep 30" scripts # sleep 90',
 		'node scripts/sleep 300',
-		'(sleep 300 &) ; echo started'
+		'(sleep 300 &) ; echo started',
+		'npm run dev & for i in {1..30}; do curl -sf localhost:5173 && break; sleep 1; done',
+		'for i in $(seq 1 60); do curl -sf localhost:5173 && break; sleep 1; done',
+		'(sleep 30; kill $PID) & wait $PID',
+		'sleep 300 > /dev/null 2>&1 & echo $!',
+		`git commit -m "$(cat <<'EOF'\nfix: drop the "sleep 60" before the benchmark\nEOF\n)"`
 	])('allows: %s', (command) => expect(refuse(command)).toBeUndefined());
 
 	it.each([
@@ -36,6 +41,8 @@ describe('the check on shell commands', () => {
 		'kill $(pgrep -f "vite preview")',
 		'kill -9 $(pidof node)',
 		'pgrep -f vite | xargs kill',
+		"ps aux | grep vite | awk '{print $2}' | xargs kill",
+		`git commit -m "$(cat <<'EOF'\nfix: the 15" layout\nEOF\n)" && pkill -f vite`,
 		'for p in a b; do pkill $p; done'
 	])('refuses to stop programs by name: %s', (command) =>
 		expect(refuse(command, true)).toContain('kill NUMBER')
@@ -46,6 +53,11 @@ describe('the check on shell commands', () => {
 		'kill $(cat dev.pid)',
 		'kill $(lsof -ti tcp:4173 -sTCP:LISTEN)',
 		'pkill -P $SERVER',
+		'pkill -P "$SERVER"',
+		'kill $(pgrep -P $P)',
+		'kill -- -$(ps -o pgid= -p $P)',
+		'kill -0 $P && ps aux | grep vite',
+		`git commit -m "$(cat <<'EOF'\ntest: cover "a; pkill b" in the hook\nEOF\n)"`,
 		'pgrep -fl vite',
 		'grep -rn pkill .claude',
 		'git log --grep "pkill -f"'
@@ -56,10 +68,25 @@ describe('the check on shell commands', () => {
 	it.each([
 		'nohup ./bench > log 2>&1 &',
 		'(setsid nohup node x.mjs &); sleep 1',
-		'cd a && nohup npm test &'
+		'cd a && nohup npm test &',
+		'FOO=1 nohup node x.mjs &'
 	])('refuses jobs nobody hears back from: %s', (command) =>
 		expect(refuse(command)).toContain('run_in_background')
 	);
+
+	it('refuses what zsh would change, and only in zsh', () => {
+		const changed = ['git show $B:src/app.html', 'git show "$B:src/app.html"', 'echo $A:tail'];
+		const same = [
+			'git show ${B}:src/app.html',
+			"echo '$B:src'",
+			'echo $HOST:5173 $A:$B $A:/x $A:main'
+		];
+		for (const command of changed) {
+			expect(refuse(command, false, true)).toMatch(/zsh.*Write `\$\{\w\}:`/);
+			expect(refuse(command)).toBeUndefined();
+		}
+		for (const command of same) expect(refuse(command, false, true)).toBeUndefined();
+	});
 
 	it('reads the command, not the text in it', () => {
 		expect(bare(`echo "a; pkill b" 'c' # d`).trim()).toBe(`echo "" ''`);

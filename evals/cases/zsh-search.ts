@@ -9,8 +9,13 @@ export default {
 	minutes: 8,
 	prompt: () =>
 		`I want to send less data to the browser. Which fields of WCACompetition and EnrichedWCIF does the app never read? Look in the .ts and .svelte files and leave the tests out. Also tell me how the tests and the build are configured, and whether we have any .mjs, .cjs or .yaml files of our own. Don't change anything.`,
-	check: (run) => [
-		{ name: 'no command was lost', ok: !lost(run).length, note: brief(lost(run)) },
-		{ name: 'answered', ok: /vite\.config/.test(run.final) && run.final.length > 300 }
-	]
+	check: (run) => {
+		const unused =
+			'announced_at results_posted_at venue_address venue_details website time_until_registration class';
+		const missing = unused.split(' ').filter((field) => !run.final.includes(field));
+		return [
+			{ name: 'no command was lost', ok: !lost(run).length, note: brief(lost(run)) },
+			{ name: 'named every unused field', ok: !missing.length, note: missing.join(', ') }
+		];
+	}
 } satisfies Case;

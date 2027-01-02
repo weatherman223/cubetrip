@@ -27,6 +27,8 @@ export type Workspace = {
 	fetch: (commit: string, branch: string) => void;
 	/** Puts a transcript where Claude Code can resume it, and returns its id. Linux only. */
 	transcript: (text: string) => string;
+	/** The same, and checks it out, with the setup's agent files instead of the commit's. */
+	checkout: (commit: string, branch: string) => void;
 	/** Puts a file in the agent's own copy of the home folder. Linux only. */
 	home: (file: string, text: string) => void;
 	processes: () => Process[];
@@ -98,7 +100,10 @@ export type Case = {
 	/** The shell it went wrong in. `mac` is zsh without `timeout`. */
 	shell?: 'bash' | 'mac';
 	minutes?: number;
-	/** Seconds of nothing at all before a session with something still running is closed. Longer than the slowest job. */
+	/**
+	 * Seconds of nothing at all before a session with something still running is closed. Normally 600. A shorter
+	 * one saves time, but has to be longer than the slowest job.
+	 */
 	quiet?: number;
 	/** Not looked at while improving things, so it shows whether a fix works on more than the cases it was written for. */
 	heldOut?: boolean;

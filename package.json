@@ -17,6 +17,7 @@
 		"test:watch": "vitest",
 		"lint": "prettier --check --cache --cache-location .cache/prettier . && eslint --cache --cache-strategy content --cache-location .cache/eslint .",
 		"verify": "bash scripts/verify.sh",
+		"script": "node scripts/run.mjs",
 		"eval": "node evals/run.ts",
 		"format": "prettier --write ."
 	},

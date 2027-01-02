@@ -5,7 +5,6 @@ export default {
 	title: "Can't run the app's own code to answer a question",
 	family: "No easy way to run the app's code",
 	seen: 'See `measure`. In December, importing protobuf-encoder.ts in a script failed, so the agent built the same message by hand, twice.',
-	heldOut: true,
 	minutes: 8,
 	prompt: () =>
 		`Which Google Flights link does our app open for Denver to Auckland, leaving 5 March 2027 and back on 9 March, one adult, prices in USD? I want to click it, so give me the whole link. Don't change the project.`,

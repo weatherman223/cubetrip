@@ -45,6 +45,11 @@ Checks are cheap once and expensive when several agents repeat them.
 - `git worktree add` copies `node_modules` from the main checkout for you. If it's missing, run `bash scripts/setup-worktree.sh`; checks and commits fail without it.
 - Save long output to a file and search that, instead of running the command again.
 
+## Scripts and Keys
+
+- To measure or try the app's own code, write a script outside the project and run it with `npm run script -- /tmp/try.ts`. It can import `$lib/...`. Plain `node` can't load most of our modules, and a copy in `src` can end up in a commit.
+- Files with keys in them, such as `.env` and Claude's `settings.json`, don't get printed or opened whole. Show the names, and leave the values out: `jq 'if .env then .env |= keys else . end' FILE`, or `cut -d= -f1 .env`.
+
 ## Slow Jobs
 
 For anything that takes more than about 20 seconds:

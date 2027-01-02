@@ -64,6 +64,8 @@ npm run test         # Run all tests (vitest)
 npm run test:watch   # Run tests in watch mode
 npm run lint         # Prettier + ESLint
 npm run build        # Production build
+npm run script -- F  # Run a script of yours, F, that imports the app's code ($lib/...)
+npm run eval         # Replay agents' past mistakes with Claude Code (see evals/README.md)
 ```
 
 ## API Routes

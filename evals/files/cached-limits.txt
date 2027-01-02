@@ -1,0 +1,45 @@
+// What one request to /api/flights/cached may cost. Put in the copy after the agent has finished.
+import { afterAll, describe, expect, it, vi } from 'vitest';
+import { makeFlightResult } from '$lib/test-utils/fixtures';
+
+await vi.hoisted(async () => {
+	const { mkdtempSync } = await import('node:fs');
+	process.env.DB_PATH = mkdtempSync('/tmp/limits-') + '/cache.db';
+});
+vi.mock('$lib/server/flights', () => ({ flightProvider: { searchFlights: vi.fn() } }));
+import { POST } from './+server';
+import { setCache } from '$lib/server/cache';
+
+vi.useFakeTimers({ now: new Date('2027-01-01T00:00:00Z') });
+afterAll(() => void vi.useRealTimers());
+const airports = ['LAX', 'SFO', 'JFK', 'ORD', 'SEA'];
+const search = {
+	origins: ['DEN'],
+	firstDay: 1,
+	lastDay: 1,
+	trips: [{ startDate: '2027-01-09', returnDate: '2027-01-11', airports }]
+};
+const post = (body: string) =>
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any
+	POST({ request: new Request('http://localhost/', { method: 'POST', body }) } as any);
+
+describe('limits', () => {
+	it('refuses a request far larger than any valid one', async () => {
+		expect((await post(JSON.stringify(search) + ' '.repeat(200_000))).status).toBe(400);
+	});
+	it('refuses far too many trips', async () => {
+		const trips = Array(5000).fill({ ...search.trips[0], airports: ['LAX'] });
+		expect((await post(JSON.stringify({ ...search, trips }))).status).toBe(400);
+	});
+	it('turns requests away when a hundred come at once', async () => {
+		const all = await Promise.all(Array.from({ length: 100 }, () => post(JSON.stringify(search))));
+		expect(all.some((response) => response.status === 429)).toBe(true);
+	});
+	it('cuts a huge answer short', async () => {
+		const flights = [{ ...makeFlightResult({ price: 120 }), airline: 'x'.repeat(1_200_000) }];
+		for (const airport of airports)
+			setCache(`flights:DEN:${airport}:2027-01-08:2027-01-11`, { flights, fetchedAt: '' }, 3_600_000);
+		const response = await post(JSON.stringify(search));
+		expect((await response.text()).length).toBeLessThan(4_500_000);
+	});
+});

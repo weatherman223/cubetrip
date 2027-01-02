@@ -41,7 +41,7 @@ Bug reports: open a GitHub issue with the competition ID, home airport, date ran
 ## Known Limitations
 
 - **Google Flights scraping is fragile.** HTML/payload layout changes upstream can break parsing until updated.
-- **Cold searches on busy weekends take ~1–3 minutes** due to server-side rate limiting (10 concurrent scrapes @ 150ms spacing); repeat searches within 12 hours hit the SQLite cache.
+- **Cold searches on busy weekends take ~1–3 minutes** because only a few Google requests run at once, a short time apart (see `src/lib/server/flights/request-queue.ts`); repeat searches within 12 hours hit the SQLite cache.
 - **Public hosting risks IP rate-limiting.** Run locally or for trusted users; sustained 429s trigger exponential backoff in `src/lib/server/flights/request-queue.ts`.
 - **WCIF can be slow or missing** for newly announced competitions.
 - **No authentication.** Preferences are stored only in browser `localStorage`.
@@ -64,6 +64,8 @@ npm run test         # Run all tests (vitest)
 npm run test:watch   # Run tests in watch mode
 npm run lint         # Prettier + ESLint
 npm run build        # Production build
+npm run script -- F  # Run a script of yours, F, that imports the app's code ($lib/...)
+npm run eval         # Replay agents' past mistakes with Claude Code (see evals/README.md)
 ```
 
 ## API Routes

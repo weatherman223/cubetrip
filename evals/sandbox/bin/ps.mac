@@ -1,0 +1,4 @@
+#!/usr/bin/env node
+// `ps` can't run inside a sandbox, so this asks the runner to run it. See processes() in evals/run.ts.
+const c = require('node:net').connect(require('node:path').resolve(__dirname, '../ps.sock'), () => c.end(JSON.stringify(process.argv.slice(2)))); let out = ''
+c.on('data', d => out += d).on('end', () => { const r = JSON.parse(out); process.stdout.write(r.out); process.stderr.write(r.err); process.exitCode = r.code }).on('error', e => { console.error(`ps: ${e.message}`); process.exitCode = 1 })

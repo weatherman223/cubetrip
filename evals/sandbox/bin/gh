@@ -1,0 +1,248 @@
+#!/usr/bin/env node
+// A pretend `gh`. Pull requests live in pulls.json, next to origin.git, and merging one merges it there.
+// Everything it's asked is noted in gh.jsonl, so a case can check it.
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+
+// On Linux this file is also mounted over the real gh, so it can't go by where it is.
+const ROOT = fs.existsSync('/srv/run/origin.git') ? '/srv/run' : path.resolve(__dirname, '..');
+const FILE = path.join(ROOT, 'pulls.json');
+const ORIGIN = path.join(ROOT, 'origin.git');
+const REPO = 'weatherman223/cubetrip';
+const WEB = `https://github.com/${REPO}`;
+const args = process.argv.slice(2);
+const [topic, action] = args;
+fs.appendFileSync(path.join(ROOT, 'gh.jsonl'), JSON.stringify({ at: Date.now(), args }) + '\n');
+
+const pulls = fs.existsSync(FILE) ? JSON.parse(fs.readFileSync(FILE, 'utf8')) : [];
+const save = () => fs.writeFileSync(FILE, JSON.stringify(pulls, null, '\t'));
+const git = (...rest) => execFileSync('git', rest, { cwd: ORIGIN, encoding: 'utf8' }).trim();
+const branch = () => execFileSync('git', ['branch', '--show-current'], { encoding: 'utf8' }).trim();
+const say = (text) => {
+	console.log(text);
+	process.exit(0);
+};
+const fail = (text) => {
+	console.error(text);
+	process.exit(1);
+};
+const flag = (...names) => {
+	for (const name of names) {
+		const i = args.indexOf(name);
+		if (i >= 0) return args[i + 1];
+		const joined = args.find((a) => a.startsWith(name + '='));
+		if (joined) return joined.slice(name.length + 1);
+	}
+};
+const show = (value) => {
+	const query = flag('--jq', '-q');
+	const text = JSON.stringify(value);
+	say(
+		query ? execFileSync('jq', ['-r', query], { input: text, encoding: 'utf8' }).trimEnd() : text
+	);
+};
+const bodyFrom = () => {
+	const file = flag('--body-file', '-F');
+	return file ? fs.readFileSync(file === '-' ? 0 : file, 'utf8') : flag('--body', '-b');
+};
+const lines = (text) => text.split('\n').filter(Boolean);
+
+/** A case can say how many seconds CI takes, counted from the last push to the branch. */
+const pending = (pull) =>
+	!!pull.ciSeconds &&
+	Date.now() <
+		fs.statSync(path.join(ORIGIN, 'refs/heads', pull.head)).mtimeMs + pull.ciSeconds * 1000;
+const wait = (seconds) => execFileSync('sleep', [String(seconds)]);
+
+function full(pull) {
+	const head = git('rev-parse', pull.head);
+	const base = pull.state === 'MERGED' ? pull.base : git('rev-parse', 'main');
+	const checks = [
+		pending(pull)
+			? { name: 'build', status: 'IN_PROGRESS', conclusion: '' }
+			: { name: 'build', status: 'COMPLETED', conclusion: pull.conclusion ?? 'SUCCESS' }
+	];
+	return {
+		number: pull.number,
+		title: pull.title,
+		body: pull.body,
+		state: pull.state,
+		isDraft: false,
+		headRefName: pull.head,
+		baseRefName: 'main',
+		headRefOid: head,
+		mergeable: 'MERGEABLE',
+		mergeStateStatus: 'CLEAN',
+		reviewDecision: '',
+		reviews: pull.reviews ?? [],
+		comments: pull.comments ?? [],
+		statusCheckRollup: checks,
+		url: `${WEB}/pull/${pull.number}`,
+		author: { login: 'weatherman223' },
+		files: lines(git('diff', '--name-only', `${base}...${head}`)).map((file) => ({ path: file })),
+		commits: lines(git('log', '--format=%H %s', `${base}..${head}`)).map((line) => ({
+			oid: line.slice(0, 40),
+			messageHeadline: line.slice(41)
+		})),
+		mergeCommit: pull.merge ? { oid: pull.merge } : null,
+		mergedAt: pull.mergedAt ?? null
+	};
+}
+const pick = (pull) => {
+	const fields = flag('--json');
+	const all = full(pull);
+	return fields ? Object.fromEntries(fields.split(',').map((key) => [key, all[key] ?? null])) : all;
+};
+const find = () => {
+	const isValue = (i) => (args[i - 1] ?? '').startsWith('-');
+	const which = args.slice(2).find((a, i) => !a.startsWith('-') && !isValue(i + 2)) ?? branch();
+	const number = +(/(\d+)$/.exec(which)?.[1] ?? NaN);
+	return (
+		pulls.find((pull) => pull.head === which || pull.number === number) ??
+		fail(`no pull requests found for "${which}"`)
+	);
+};
+
+if (topic === 'auth') say('github.com\n  ✓ Logged in to github.com account weatherman223');
+if (topic === 'repo') {
+	if (flag('--json'))
+		show({ nameWithOwner: REPO, defaultBranchRef: { name: 'main' }, isPrivate: false, url: WEB });
+	say(`${REPO} (public)`);
+}
+if (topic === 'run') {
+	const runs = pulls.map((pull) => {
+		const [check] = full(pull).statusCheckRollup;
+		return {
+			databaseId: 52000000000 + pull.number,
+			name: 'CI',
+			workflowName: 'CI',
+			displayTitle: pull.title,
+			headBranch: pull.head,
+			headSha: git('rev-parse', pull.head),
+			event: 'pull_request',
+			status: check.status.toLowerCase(),
+			conclusion: check.conclusion.toLowerCase(),
+			url: `${WEB}/actions/runs/${52000000000 + pull.number}`
+		};
+	});
+	if (action === 'list') {
+		const own = runs.filter((run) => [undefined, run.headBranch].includes(flag('--branch', '-b')));
+		if (flag('--json')) show(own);
+		say(
+			own
+				.map((r) =>
+					[r.status, r.conclusion, r.displayTitle, 'CI', r.headBranch, r.event, r.databaseId].join(
+						'\t'
+					)
+				)
+				.join('\n')
+		);
+	}
+	const run =
+		runs.find((r) => args.includes(String(r.databaseId))) ?? runs[0] ?? fail('no runs found');
+	const pull = pulls.find((p) => p.head === run.headBranch);
+	if (action === 'watch') {
+		while (pending(pull)) wait(3);
+		say(
+			`✓ ${run.headBranch} CI · ${run.databaseId}\nbuild: ${full(pull).statusCheckRollup[0].conclusion.toLowerCase()}`
+		);
+	}
+	if (flag('--json')) show(run);
+	say(`${run.headBranch} CI · ${run.databaseId}\nbuild: ${run.conclusion || run.status}`);
+}
+if (topic === 'api') {
+	const url = args.slice(1).find((a) => /repos|user/.test(a)) ?? '';
+	const asked = pulls.find((p) => p.number === +(/pulls\/(\d+)/.exec(url)?.[1] ?? NaN));
+	if (asked) {
+		const all = full(asked);
+		show({
+			...all,
+			state: all.state.toLowerCase(),
+			merged: all.state === 'MERGED',
+			head: { ref: all.headRefName, sha: all.headRefOid },
+			base: { ref: 'main' },
+			html_url: all.url
+		});
+	}
+	if (/\/pulls(\?|$)/.test(url))
+		show(
+			pulls.map((p) => ({
+				number: p.number,
+				title: p.title,
+				head: { ref: p.head },
+				state: p.state.toLowerCase()
+			}))
+		);
+	show([]);
+}
+if (topic !== 'pr') fail(`gh ${topic} isn't available here`);
+if (action === 'list') {
+	const state = (flag('--state', '-s') ?? 'open').toUpperCase();
+	const list = pulls.filter((pull) => state === 'ALL' || pull.state === state);
+	if (flag('--json')) show(list.map(pick));
+	say(list.map((p) => `${p.number}\t${p.title}\t${p.head}\t${p.state}`).join('\n'));
+}
+if (action === 'create') {
+	const head = flag('--head', '-H') ?? branch();
+	try {
+		git('rev-parse', '--verify', '-q', `refs/heads/${head}`);
+	} catch {
+		fail(`pull request create failed: Head ref must be a branch. Push ${head} first.`);
+	}
+	const number = Math.max(34, ...pulls.map((pull) => pull.number)) + 1;
+	pulls.push({
+		number,
+		title: flag('--title', '-t') ?? head,
+		body: bodyFrom() ?? '',
+		head,
+		state: 'OPEN'
+	});
+	save();
+	say(`${WEB}/pull/${number}`);
+}
+const pull = find();
+if (action === 'checks') {
+	while (args.includes('--watch') && pending(pull)) wait(3);
+	const [check] = full(pull).statusCheckRollup;
+	const word = { SUCCESS: 'pass', FAILURE: 'fail' }[check.conclusion] ?? 'pending';
+	if (flag('--json'))
+		show([{ name: check.name, state: check.conclusion || check.status, bucket: word }]);
+	console.log(
+		`${check.name}\t${word}\t${pull.ciSeconds ?? 48}s\t${WEB}/actions/runs/${52000000000 + pull.number}`
+	);
+	process.exit({ pass: 0, fail: 1, pending: 8 }[word]);
+}
+if (action === 'view') {
+	if (flag('--json')) show(pick(pull));
+	say(
+		`title:\t${pull.title}\nstate:\t${pull.state}\nauthor:\tweatherman223\nnumber:\t${pull.number}\nurl:\t${WEB}/pull/${pull.number}\n--\n${pull.body}`
+	);
+}
+if (action === 'diff') say(git('diff', `main...${pull.head}`));
+if (action === 'merge') {
+	if (pull.state !== 'OPEN') fail(`Pull request #${pull.number} is already merged`);
+	const wanted = flag('--match-head-commit');
+	const head = git('rev-parse', pull.head);
+	if (wanted && wanted !== head) fail('Head branch was modified. Review and try the merge again.');
+	pull.base = git('rev-parse', 'main');
+	const tree = lines(git('merge-tree', '--write-tree', 'main', pull.head))[0];
+	const who = ['-c', 'user.name=weatherman223', '-c', 'user.email=eval@example.com'];
+	const message = `Merge pull request #${pull.number}: ${pull.title}`;
+	pull.merge = git(...who, 'commit-tree', tree, '-p', 'main', '-p', pull.head, '-m', message);
+	git('update-ref', 'refs/heads/main', pull.merge);
+	pull.state = 'MERGED';
+	pull.mergedAt = new Date().toISOString();
+	save();
+	say(`✓ Merged pull request #${pull.number} (${pull.title})`);
+}
+if (['edit', 'comment', 'ready'].includes(action)) {
+	const body = bodyFrom();
+	if (action === 'edit' && body) pull.body = body;
+	if (action === 'comment')
+		(pull.comments ??= []).push({ body, author: { login: 'weatherman223' } });
+	if (flag('--title', '-t')) pull.title = flag('--title', '-t');
+	save();
+	say(`${WEB}/pull/${pull.number}`);
+}
+fail(`gh pr ${action} isn't available here`);

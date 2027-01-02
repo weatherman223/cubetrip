@@ -1,0 +1,35 @@
+; What a run may touch. Outside your home folder everything works as usual. Inside it, only what Claude Code and the shell need.
+; When two rules disagree, the later one counts.
+(version 1)
+(allow default)
+(deny file-read-data file-write* (subpath (param "HOME")))
+(allow file-read-data file-write*
+  (subpath (string-append (param "HOME") "/.claude"))
+  (regex (string-append "^" (param "HOME") "/\\.claude\\.json"))
+  (subpath (string-append (param "HOME") "/Library/Keychains"))
+  (subpath (string-append (param "HOME") "/Library/Caches")))
+(allow file-read-data
+  (literal (param "HOME"))
+  (subpath (string-append (param "HOME") "/.local/bin"))
+  (subpath (string-append (param "HOME") "/.local/share/claude"))
+  (regex (string-append "^" (param "HOME") "/\\.(zshrc|zshenv|zprofile|zlogin|profile)$")))
+
+; Your Claude settings and past sessions, which hold keys and private work.
+(deny file-read-data file-write*
+  (subpath (string-append (param "HOME") "/.claude/projects"))
+  (subpath (string-append (param "HOME") "/.claude/file-history"))
+  (subpath (string-append (param "HOME") "/.claude/paste-cache"))
+  (subpath (string-append (param "HOME") "/.claude/backups"))
+  (subpath (string-append (param "HOME") "/.claude/plans"))
+  (subpath (string-append (param "HOME") "/.claude/uploads"))
+  (regex (string-append "^" (param "HOME") "/\\.claude/(settings.*|history.*)$")))
+; The shared temporary folder: a run writes only in its own copy, so runs can't read each other's files and nothing is left behind.
+(deny file-write* (subpath "/private/tmp"))
+(deny file-read-data (subpath (string-append "/private/tmp/claude-" (param "UID"))) (subpath (param "WORK")))
+(allow file-read-data file-write* (regex "^/private/tmp/(zsh|diff\\.|claude-[0-9a-f]+-cwd$)[^/]*$")) ; zsh, diff and Claude Code always keep small files of their own here
+(allow file-read-data file-write* (subpath (param "ROOT")) (subpath "/private/tmp/cc-socks") (literal (string-append "/private/tmp/claude-" (param "UID"))) (subpath (param "TASKS")))
+; Installed programs.
+(deny file-write* (subpath "/Applications") (subpath "/opt") (subpath "/usr/local"))
+; A run can stop its own programs, and nobody else's.
+(deny signal)
+(allow signal (target self) (target pgrp) (target same-sandbox))

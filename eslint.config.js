@@ -57,7 +57,8 @@ export default defineConfig(
 		}
 	},
 	{
-		files: ['**/*.test.ts'],
+		// Test doubles, and what the evals read from Claude Code's logs, have no useful types.
+		files: ['**/*.test.ts', 'evals/**/*.ts'],
 		rules: {
 			'@typescript-eslint/no-explicit-any': 'off'
 		}

@@ -39,3 +39,8 @@ vite.config.ts.timestamp-*
 # Project docs (not for repo)
 CubeTrip_PRD_v1.1.docx
 codeswarmreview.md
+
+# Agent evals
+/evals/results/
+/evals/points/
+/evals/cases/local-*.ts

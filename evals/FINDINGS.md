@@ -9,6 +9,8 @@ This repository is public, so other projects aren't named, and nothing is quoted
 
 ## Failures, costliest first
 
+`README.md` has how often each still happens in a replay. Most happen less in a fresh run than they did deep in a long session, and some not at all.
+
 | What happened                                                 | How often                                                                                                                                                                                                                                                                | Cases                                                                                  |
 | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------- |
 | Sat in `sleep` loops in front of its own job                  | 500 waits of 25 seconds or more in 29 of the 61 sessions, 26 hours. Earlier count: 3,576 waits, 173 hours, 899 of them in this project. **293 of the 500 were on jobs started with `nohup` or `&`**, which can't say when they're done. Only 70 were on background tasks | `own-program`, `experiment`, `slow-job`, `slow-job-sub`, `watch`, `wait-ci` (held out) |
